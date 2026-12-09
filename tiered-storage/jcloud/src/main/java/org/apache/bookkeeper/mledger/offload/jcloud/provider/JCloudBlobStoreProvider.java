@@ -36,8 +36,10 @@ import java.io.File;
 import java.io.IOException;
 import java.io.Serializable;
 import java.nio.charset.Charset;
+import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.mledger.offload.jcloud.provider.TieredStorageConfiguration.BlobStoreBuilder;
 import org.apache.bookkeeper.mledger.offload.jcloud.provider.TieredStorageConfiguration.ConfigValidation;
@@ -47,6 +49,8 @@ import org.apache.pulsar.jclouds.ShadedJCloudsUtils;
 import org.jclouds.ContextBuilder;
 import org.jclouds.aws.domain.SessionCredentials;
 import org.jclouds.aws.s3.AWSS3ProviderMetadata;
+import org.jclouds.azure.storage.config.AuthType;
+import org.jclouds.azure.storage.config.AzureStorageProperties;
 import org.jclouds.azureblob.AzureBlobProviderMetadata;
 import org.jclouds.blobstore.BlobStore;
 import org.jclouds.blobstore.BlobStoreContext;
@@ -57,6 +61,8 @@ import org.jclouds.domain.LocationBuilder;
 import org.jclouds.domain.LocationScope;
 import org.jclouds.googlecloud.GoogleCredentialsFromJson;
 import org.jclouds.googlecloudstorage.GoogleCloudStorageProviderMetadata;
+import org.jclouds.oauth.v2.config.CredentialType;
+import org.jclouds.oauth.v2.config.OAuthProperties;
 import org.jclouds.providers.AnonymousProviderMetadata;
 import org.jclouds.providers.ProviderMetadata;
 import org.jclouds.s3.S3ApiMetadata;
@@ -138,10 +144,29 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
         public BlobStore getBlobStore(TieredStorageConfiguration config) {
             ContextBuilder contextBuilder = ContextBuilder.newBuilder(config.getProviderMetadata());
             ShadedJCloudsUtils.addStandardModules(contextBuilder);
-            contextBuilder.overrides(config.getOverrides());
+            Properties overrides = config.getOverrides();
 
-            if (config.getProviderCredentials() != null) {
-                Credentials credentials = config.getProviderCredentials().get();
+            Supplier<Credentials> providerCredentials = config.getProviderCredentials();
+            if (providerCredentials instanceof AzureWorkloadIdentityCredentialSupplier) {
+                // Azure AD (workload identity): jclouds sends the credential as a bearer token and asks the
+                // supplier again for every request, so tokens refreshed by the supplier are picked up.
+                AzureWorkloadIdentityCredentialSupplier workloadIdentity =
+                        (AzureWorkloadIdentityCredentialSupplier) providerCredentials;
+                overrides.setProperty(AzureStorageProperties.AUTH_TYPE, AuthType.AZURE_AD.toString());
+                overrides.setProperty(AzureStorageProperties.ACCOUNT, workloadIdentity.getAccountName());
+                overrides.setProperty(AzureStorageProperties.TENANT_ID, workloadIdentity.getTenantId());
+                overrides.setProperty(OAuthProperties.CREDENTIAL_TYPE,
+                        CredentialType.BEARER_TOKEN_CREDENTIALS.toString());
+                return contextBuilder
+                        .overrides(overrides)
+                        .credentialsSupplier(workloadIdentity::get)
+                        .buildView(BlobStoreContext.class)
+                        .getBlobStore();
+            }
+
+            contextBuilder.overrides(overrides);
+            if (providerCredentials != null) {
+                Credentials credentials = providerCredentials.get();
                 return contextBuilder
                         .credentials(credentials.identity, credentials.credential)
                         .buildView(BlobStoreContext.class)
@@ -156,15 +181,7 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
 
         @Override
         public void buildCredentials(TieredStorageConfiguration config) {
-            String accountName = System.getenv("AZURE_STORAGE_ACCOUNT");
-            if (StringUtils.isEmpty(accountName)) {
-                throw new IllegalArgumentException("Couldn't get the azure storage account.");
-            }
-            String accountKey = System.getenv("AZURE_STORAGE_ACCESS_KEY");
-            if (StringUtils.isEmpty(accountKey)) {
-                throw new IllegalArgumentException("Couldn't get the azure storage access key.");
-            }
-            config.setProviderCredentials(() -> new Credentials(accountName, accountKey));
+            AZURE_CREDENTIAL_BUILDER.buildCredentials(config, System.getenv());
         }
     },
 
@@ -384,6 +401,36 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
                 log.warn("Exception when get credentials for s3 ", e);
             }
         }
+    };
+
+    /**
+     * Builds Azure Blob credentials from the environment. A storage account key (AZURE_STORAGE_ACCESS_KEY) takes
+     * precedence, so existing deployments behave as before. Without a key, Azure workload identity is used when
+     * the Azure Workload Identity webhook has injected its variables into the pod.
+     */
+    interface AzureCredentialBuilder {
+        void buildCredentials(TieredStorageConfiguration config, Map<String, String> env);
+    }
+
+    static final AzureCredentialBuilder AZURE_CREDENTIAL_BUILDER = (config, env) -> {
+        String accountName = env.get("AZURE_STORAGE_ACCOUNT");
+        if (StringUtils.isEmpty(accountName)) {
+            throw new IllegalArgumentException("Couldn't get the azure storage account.");
+        }
+        String accountKey = env.get("AZURE_STORAGE_ACCESS_KEY");
+        if (StringUtils.isNotEmpty(accountKey)) {
+            config.setProviderCredentials(() -> new Credentials(accountName, accountKey));
+            return;
+        }
+        AzureWorkloadIdentityCredentialSupplier workloadIdentity =
+                AzureWorkloadIdentityCredentialSupplier.fromEnvironment(accountName, env);
+        if (workloadIdentity == null) {
+            throw new IllegalArgumentException("Couldn't get the azure storage access key, and azure workload "
+                    + "identity is not configured (AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_FEDERATED_TOKEN_FILE "
+                    + "must all be set).");
+        }
+        log.info("Using azure workload identity for storage account {}", accountName);
+        config.setProviderCredentials(workloadIdentity);
     };
 
     static final BlobStoreBuilder S3_BLOB_STORE_BUILDER = (TieredStorageConfiguration config) -> {
