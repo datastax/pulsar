@@ -36,8 +36,10 @@ import java.io.File;
 import java.io.IOException;
 import java.io.Serializable;
 import java.nio.charset.Charset;
+import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.bookkeeper.mledger.offload.jcloud.provider.TieredStorageConfiguration.BlobStoreBuilder;
 import org.apache.bookkeeper.mledger.offload.jcloud.provider.TieredStorageConfiguration.ConfigValidation;
@@ -47,6 +49,8 @@ import org.apache.pulsar.jclouds.ShadedJCloudsUtils;
 import org.jclouds.ContextBuilder;
 import org.jclouds.aws.domain.SessionCredentials;
 import org.jclouds.aws.s3.AWSS3ProviderMetadata;
+import org.jclouds.azure.storage.config.AuthType;
+import org.jclouds.azure.storage.config.AzureStorageProperties;
 import org.jclouds.azureblob.AzureBlobProviderMetadata;
 import org.jclouds.blobstore.BlobStore;
 import org.jclouds.blobstore.BlobStoreContext;
@@ -57,6 +61,8 @@ import org.jclouds.domain.LocationBuilder;
 import org.jclouds.domain.LocationScope;
 import org.jclouds.googlecloud.GoogleCredentialsFromJson;
 import org.jclouds.googlecloudstorage.GoogleCloudStorageProviderMetadata;
+import org.jclouds.oauth.v2.config.CredentialType;
+import org.jclouds.oauth.v2.config.OAuthProperties;
 import org.jclouds.providers.AnonymousProviderMetadata;
 import org.jclouds.providers.ProviderMetadata;
 import org.jclouds.s3.S3ApiMetadata;
@@ -108,23 +114,19 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
 
         @Override
         public BlobStore getBlobStore(TieredStorageConfiguration config) {
-            return BLOB_STORE_BUILDER.getBlobStore(config);
+            Properties extraOverrides = new Properties();
+            if (config.getProviderCredentials() instanceof GcpMetadataServerCredentialSupplier) {
+                // GKE workload identity: the supplier returns an OAuth access token, which jclouds sends as a
+                // bearer token instead of signing a JWT with a service account private key.
+                extraOverrides.setProperty(OAuthProperties.CREDENTIAL_TYPE,
+                        CredentialType.BEARER_TOKEN_CREDENTIALS.toString());
+            }
+            return buildBlobStore(config, extraOverrides);
         }
 
         @Override
         public void buildCredentials(TieredStorageConfiguration config) {
-            if (config.getCredentials() == null) {
-                try {
-                    String gcsKeyContent = Files.asCharSource(
-                            new File(config.getConfigProperty(GCS_ACCOUNT_KEY_FILE_FIELD)),
-                            Charset.defaultCharset()).read();
-                    config.setProviderCredentials(() -> new GoogleCredentialsFromJson(gcsKeyContent).get());
-                } catch (IOException ioe) {
-                    log.error("Cannot read GCS service account credentials file: {}",
-                            config.getConfigProperty("gcsManagedLedgerOffloadServiceAccountKeyFile"));
-                    throw new IllegalArgumentException(ioe);
-                }
-            }
+            buildGcsCredentials(config, System.getenv());
         }
     },
 
@@ -138,10 +140,29 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
         public BlobStore getBlobStore(TieredStorageConfiguration config) {
             ContextBuilder contextBuilder = ContextBuilder.newBuilder(config.getProviderMetadata());
             ShadedJCloudsUtils.addStandardModules(contextBuilder);
-            contextBuilder.overrides(config.getOverrides());
+            Properties overrides = config.getOverrides();
 
-            if (config.getProviderCredentials() != null) {
-                Credentials credentials = config.getProviderCredentials().get();
+            Supplier<Credentials> providerCredentials = config.getProviderCredentials();
+            if (providerCredentials instanceof AzureWorkloadIdentityCredentialSupplier) {
+                // Azure AD (workload identity): jclouds sends the credential as a bearer token and asks the
+                // supplier again for every request, so tokens refreshed by the supplier are picked up.
+                AzureWorkloadIdentityCredentialSupplier workloadIdentity =
+                        (AzureWorkloadIdentityCredentialSupplier) providerCredentials;
+                overrides.setProperty(AzureStorageProperties.AUTH_TYPE, AuthType.AZURE_AD.toString());
+                overrides.setProperty(AzureStorageProperties.ACCOUNT, workloadIdentity.getAccountName());
+                overrides.setProperty(AzureStorageProperties.TENANT_ID, workloadIdentity.getTenantId());
+                overrides.setProperty(OAuthProperties.CREDENTIAL_TYPE,
+                        CredentialType.BEARER_TOKEN_CREDENTIALS.toString());
+                return contextBuilder
+                        .overrides(overrides)
+                        .credentialsSupplier(workloadIdentity::get)
+                        .buildView(BlobStoreContext.class)
+                        .getBlobStore();
+            }
+
+            contextBuilder.overrides(overrides);
+            if (providerCredentials != null) {
+                Credentials credentials = providerCredentials.get();
                 return contextBuilder
                         .credentials(credentials.identity, credentials.credential)
                         .buildView(BlobStoreContext.class)
@@ -156,15 +177,7 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
 
         @Override
         public void buildCredentials(TieredStorageConfiguration config) {
-            String accountName = System.getenv("AZURE_STORAGE_ACCOUNT");
-            if (StringUtils.isEmpty(accountName)) {
-                throw new IllegalArgumentException("Couldn't get the azure storage account.");
-            }
-            String accountKey = System.getenv("AZURE_STORAGE_ACCESS_KEY");
-            if (StringUtils.isEmpty(accountKey)) {
-                throw new IllegalArgumentException("Couldn't get the azure storage access key.");
-            }
-            config.setProviderCredentials(() -> new Credentials(accountName, accountKey));
+            AZURE_CREDENTIAL_BUILDER.buildCredentials(config, System.getenv());
         }
     },
 
@@ -301,10 +314,15 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
         }
     };
 
-    static final BlobStoreBuilder BLOB_STORE_BUILDER = (TieredStorageConfiguration config) -> {
+    static final BlobStoreBuilder BLOB_STORE_BUILDER =
+            (TieredStorageConfiguration config) -> buildBlobStore(config, new Properties());
+
+    static BlobStore buildBlobStore(TieredStorageConfiguration config, Properties extraOverrides) {
         ContextBuilder contextBuilder = ContextBuilder.newBuilder(config.getProviderMetadata());
         ShadedJCloudsUtils.addStandardModules(contextBuilder);
-        contextBuilder.overrides(config.getOverrides());
+        Properties overrides = config.getOverrides();
+        overrides.putAll(extraOverrides);
+        contextBuilder.overrides(overrides);
 
         if (StringUtils.isNotEmpty(config.getServiceEndpoint())) {
             contextBuilder.endpoint(config.getServiceEndpoint());
@@ -321,8 +339,35 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
                     .buildView(BlobStoreContext.class)
                     .getBlobStore();
         }
+    }
 
-    };
+    /**
+     * Builds Google Cloud Storage credentials. A service account key file
+     * (gcsManagedLedgerOffloadServiceAccountKeyFile) takes precedence, so existing deployments behave as before.
+     * Without a key file, OAuth tokens come from the GCE/GKE metadata server, which serves the Google service
+     * account bound through GKE workload identity.
+     */
+    static void buildGcsCredentials(TieredStorageConfiguration config, Map<String, String> env) {
+        if (config.getCredentials() != null) {
+            return;
+        }
+        String keyFile = config.getConfigProperty(GCS_ACCOUNT_KEY_FILE_FIELD);
+        if (StringUtils.isBlank(keyFile)) {
+            GcpMetadataServerCredentialSupplier metadataServer =
+                    GcpMetadataServerCredentialSupplier.fromEnvironment(env);
+            log.info("No {} configured, using GCP metadata server credentials (GKE workload identity) from {}",
+                    GCS_ACCOUNT_KEY_FILE_FIELD, metadataServer.getTokenUri());
+            config.setProviderCredentials(metadataServer);
+            return;
+        }
+        try {
+            String gcsKeyContent = Files.asCharSource(new File(keyFile), Charset.defaultCharset()).read();
+            config.setProviderCredentials(() -> new GoogleCredentialsFromJson(gcsKeyContent).get());
+        } catch (IOException ioe) {
+            log.error("Cannot read GCS service account credentials file: {}", keyFile);
+            throw new IllegalArgumentException(ioe);
+        }
+    }
 
     static final CredentialBuilder AWS_CREDENTIAL_BUILDER = (TieredStorageConfiguration config) -> {
         if (config.getCredentials() == null) {
@@ -384,6 +429,36 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
                 log.warn("Exception when get credentials for s3 ", e);
             }
         }
+    };
+
+    /**
+     * Builds Azure Blob credentials from the environment. A storage account key (AZURE_STORAGE_ACCESS_KEY) takes
+     * precedence, so existing deployments behave as before. Without a key, Azure workload identity is used when
+     * the Azure Workload Identity webhook has injected its variables into the pod.
+     */
+    interface AzureCredentialBuilder {
+        void buildCredentials(TieredStorageConfiguration config, Map<String, String> env);
+    }
+
+    static final AzureCredentialBuilder AZURE_CREDENTIAL_BUILDER = (config, env) -> {
+        String accountName = env.get("AZURE_STORAGE_ACCOUNT");
+        if (StringUtils.isEmpty(accountName)) {
+            throw new IllegalArgumentException("Couldn't get the azure storage account.");
+        }
+        String accountKey = env.get("AZURE_STORAGE_ACCESS_KEY");
+        if (StringUtils.isNotEmpty(accountKey)) {
+            config.setProviderCredentials(() -> new Credentials(accountName, accountKey));
+            return;
+        }
+        AzureWorkloadIdentityCredentialSupplier workloadIdentity =
+                AzureWorkloadIdentityCredentialSupplier.fromEnvironment(accountName, env);
+        if (workloadIdentity == null) {
+            throw new IllegalArgumentException("Couldn't get the azure storage access key, and azure workload "
+                    + "identity is not configured (AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_FEDERATED_TOKEN_FILE "
+                    + "must all be set).");
+        }
+        log.info("Using azure workload identity for storage account {}", accountName);
+        config.setProviderCredentials(workloadIdentity);
     };
 
     static final BlobStoreBuilder S3_BLOB_STORE_BUILDER = (TieredStorageConfiguration config) -> {

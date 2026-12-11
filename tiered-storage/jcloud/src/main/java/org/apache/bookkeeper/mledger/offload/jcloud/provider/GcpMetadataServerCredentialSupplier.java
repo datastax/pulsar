@@ -1,0 +1,119 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+package org.apache.bookkeeper.mledger.offload.jcloud.provider;
+
+import com.google.gson.JsonObject;
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Clock;
+import java.util.Map;
+import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
+
+/**
+ * Supplies Google Cloud Storage credentials from the GCE/GKE metadata server.
+ * <p>
+ * With GKE Workload Identity, a pod whose Kubernetes service account is bound to a Google service account (the
+ * {@code iam.gke.io/gcp-service-account} annotation) gets OAuth access tokens for that Google service account from
+ * the metadata server, without any key file. This supplier returns the token as the credential of a jclouds
+ * Credentials whose identity is the service account email. jclouds sends it as a bearer token when the
+ * google-cloud-storage provider runs with bearer token credentials, and derives the GCP project from the email as
+ * it does for a JSON key file.
+ * </p>
+ * <p>
+ * The metadata host can be overridden with GCE_METADATA_HOST, the variable Google's client libraries use.
+ * Caching and refresh are handled by {@link RefreshingTokenCredentialSupplier}.
+ * </p>
+ */
+@Slf4j
+public class GcpMetadataServerCredentialSupplier extends RefreshingTokenCredentialSupplier {
+
+    static final String ENV_METADATA_HOST = "GCE_METADATA_HOST";
+    static final String DEFAULT_METADATA_HOST = "metadata.google.internal";
+    static final String SERVICE_ACCOUNT_PATH = "/computeMetadata/v1/instance/service-accounts/default/";
+
+    private final URI tokenUri;
+    private final URI emailUri;
+    private final HttpClient httpClient;
+    private volatile String email;
+
+    GcpMetadataServerCredentialSupplier(String metadataHost, HttpClient httpClient, Clock clock) {
+        super(clock);
+        String host = StringUtils.isBlank(metadataHost) ? DEFAULT_METADATA_HOST : metadataHost.trim();
+        String base = StringUtils.removeEnd(host.contains("://") ? host : "http://" + host, "/");
+        this.tokenUri = URI.create(base + SERVICE_ACCOUNT_PATH + "token");
+        this.emailUri = URI.create(base + SERVICE_ACCOUNT_PATH + "email");
+        this.httpClient = httpClient;
+    }
+
+    static GcpMetadataServerCredentialSupplier fromEnvironment(Map<String, String> env) {
+        return new GcpMetadataServerCredentialSupplier(env.get(ENV_METADATA_HOST),
+                HttpClient.newBuilder().connectTimeout(HTTP_TIMEOUT).build(),
+                Clock.systemUTC());
+    }
+
+    URI getTokenUri() {
+        return tokenUri;
+    }
+
+    @Override
+    protected String describe() {
+        return "a GCP metadata server token for service account " + (email == null ? "default" : email);
+    }
+
+    @Override
+    protected Token fetchToken() throws IOException, InterruptedException {
+        if (email == null) {
+            String serviceAccount = get(emailUri).trim();
+            if (!serviceAccount.endsWith(".gserviceaccount.com")) {
+                // Workload Identity Federation without a Google service account returns "<project>.svc.id.goog".
+                // Blob reads and writes still work, but jclouds needs a service account email to derive the
+                // project, e.g. for creating a missing bucket.
+                log.warn("The GCP metadata server returned '{}', which is not a Google service account email. Bind "
+                        + "the broker's Kubernetes service account to a Google service account "
+                        + "(iam.gke.io/gcp-service-account) for full GCS offload support.", serviceAccount);
+            }
+            email = serviceAccount;
+        }
+        JsonObject json = parseObject(get(tokenUri));
+        String token = stringField(json, "access_token");
+        if (token.isEmpty()) {
+            throw new IOException("GCP metadata server " + tokenUri + " returned no access_token");
+        }
+        return new Token(email, stringField(json, "token_type"), token, longField(json, "expires_in"));
+    }
+
+    private String get(URI uri) throws IOException, InterruptedException {
+        HttpRequest request = HttpRequest.newBuilder(uri)
+                .timeout(HTTP_TIMEOUT)
+                .header("Metadata-Flavor", "Google")
+                .GET()
+                .build();
+        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() != 200) {
+            // Error bodies from the metadata server are plain text messages, never tokens.
+            throw new IOException("GCP metadata server " + uri + " returned HTTP " + response.statusCode() + ": "
+                    + StringUtils.abbreviate(StringUtils.trimToEmpty(response.body()), 300));
+        }
+        return response.body();
+    }
+}
