@@ -75,12 +75,15 @@ public class KinesisSinkCloseTest {
             pendingFutures.add(future);
             return future;
         });
-        // like the real KPL, destroy() fails everything that is still in flight
+        // like the real KPL, destroy() fails everything that is still in flight. It then stays busy for a while,
+        // so that a retry scheduled by the failure callback (retry delay is 1 ms) would fire before close() returns,
+        // i.e. before the executor is shut down. Only the "closed" guard can prevent that retry.
         doAnswer(invocation -> {
             SettableFuture<UserRecordResult> future;
             while ((future = pendingFutures.poll()) != null) {
                 future.setException(new IrrecoverableError("Destroy is called"));
             }
+            Thread.sleep(200);
             return null;
         }).when(producer).destroy();
 
@@ -113,6 +116,10 @@ public class KinesisSinkCloseTest {
 
         // 4. the function instance closes the sink
         sink.close();
+
+        // the failure caused by destroy() must not be retried: no further publish after the initial one and
+        // the single retry from step 2
+        verify(producer, times(2)).addUserRecord(anyString(), anyString(), any(ByteBuffer.class));
 
         // 5. nothing started by the sink may stay alive and keep the JVM from exiting
         Awaitility.await().atMost(Duration.ofSeconds(5)).untilAsserted(() -> {
@@ -156,6 +163,7 @@ public class KinesisSinkCloseTest {
         map.put("awsRegion", "us-east-1");
         map.put("awsCredentialPluginParam", "{\"accessKey\":\"access\",\"secretKey\":\"secret\"}");
         map.put("retainOrdering", true);
+        map.put("retryInitialDelayInMillis", 1);
         return map;
     }
 }
