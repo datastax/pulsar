@@ -67,8 +67,13 @@ public class AzureWorkloadIdentityCredentialSupplier implements Supplier<Credent
     static final String DEFAULT_AUTHORITY_HOST = "https://login.microsoftonline.com/";
     static final String STORAGE_SCOPE = "https://storage.azure.com/.default";
     static final String CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
-    // Refresh this long before expiry, so in-flight multipart uploads never carry an expired token.
+    // Refresh this long before expiry, so in-flight multipart uploads never carry an expired token. Same value as
+    // the Azure SDK (azure-core AccessTokenCache REFRESH_OFFSET) and MSAL (ACCESS_TOKEN_EXPIRE_BUFFER_IN_SEC).
     static final Duration REFRESH_MARGIN = Duration.ofMinutes(5);
+    // While the current token is still valid, wait at least this long between refresh attempts, so an Entra ID
+    // outage does not make every storage request block on a token request. Same value as azure-core's
+    // AccessTokenCache REFRESH_DELAY.
+    static final Duration MIN_REFRESH_INTERVAL = Duration.ofSeconds(30);
     private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(30);
 
     private final String accountName;
@@ -81,6 +86,7 @@ public class AzureWorkloadIdentityCredentialSupplier implements Supplier<Credent
 
     private volatile String accessToken;
     private volatile Instant expiresAt = Instant.MIN;
+    private volatile Instant nextRefreshAttempt = Instant.MIN;
 
     AzureWorkloadIdentityCredentialSupplier(String accountName, String clientId, String tenantId, Path tokenFile,
                                             String authorityHost, HttpClient httpClient, Clock clock) {
@@ -129,7 +135,12 @@ public class AzureWorkloadIdentityCredentialSupplier implements Supplier<Credent
     }
 
     private boolean needsRefresh() {
-        return accessToken == null || !clock.instant().isBefore(expiresAt.minus(REFRESH_MARGIN));
+        Instant now = clock.instant();
+        if (accessToken == null || !now.isBefore(expiresAt)) {
+            // No usable token: every request must try to get one.
+            return true;
+        }
+        return !now.isBefore(expiresAt.minus(REFRESH_MARGIN)) && !now.isBefore(nextRefreshAttempt);
     }
 
     private synchronized void refresh() {
@@ -137,6 +148,7 @@ public class AzureWorkloadIdentityCredentialSupplier implements Supplier<Credent
         if (!needsRefresh()) {
             return;
         }
+        nextRefreshAttempt = clock.instant().plus(MIN_REFRESH_INTERVAL);
         try {
             fetchToken();
         } catch (InterruptedException e) {
@@ -162,6 +174,9 @@ public class AzureWorkloadIdentityCredentialSupplier implements Supplier<Credent
 
     private void fetchToken() throws IOException, InterruptedException {
         String assertion = Files.readString(tokenFile, StandardCharsets.UTF_8).trim();
+        if (assertion.isEmpty()) {
+            throw new IOException("The federated token file " + tokenFile + " is empty");
+        }
         Map<String, String> form = new LinkedHashMap<>();
         form.put("grant_type", "client_credentials");
         form.put("client_id", clientId);
@@ -186,6 +201,12 @@ public class AzureWorkloadIdentityCredentialSupplier implements Supplier<Credent
             throw new IOException("Azure AD token endpoint " + tokenEndpoint + " returned HTTP "
                     + response.statusCode() + ": " + stringField(json, "error") + " "
                     + stringField(json, "error_description"));
+        }
+        String tokenType = stringField(json, "token_type");
+        if (!"Bearer".equalsIgnoreCase(tokenType)) {
+            // jclouds sends the token as "Authorization: Bearer"; any other token type would be rejected by storage.
+            throw new IOException("Azure AD token endpoint " + tokenEndpoint + " returned token type '" + tokenType
+                    + "', expected Bearer");
         }
         Instant issuedAt = clock.instant();
         long expiresIn = longField(json, "expires_in");

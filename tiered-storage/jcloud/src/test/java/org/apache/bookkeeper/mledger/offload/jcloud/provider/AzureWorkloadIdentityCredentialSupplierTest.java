@@ -194,6 +194,43 @@ public class AzureWorkloadIdentityCredentialSupplierTest {
     }
 
     @Test
+    public void waitsBetweenFailedRefreshAttemptsWhileTokenIsValid() {
+        AzureWorkloadIdentityCredentialSupplier supplier = newSupplier();
+        assertEquals(supplier.get().credential, "aad-token-1");
+
+        tokenStatus = 503;
+        clock.advance(Duration.ofMinutes(56));
+        assertEquals(supplier.get().credential, "aad-token-1");
+        assertEquals(tokenCalls.get(), 2);
+
+        // Within 30 seconds of the failed attempt: no new token request.
+        clock.advance(Duration.ofSeconds(29));
+        assertEquals(supplier.get().credential, "aad-token-1");
+        assertEquals(tokenCalls.get(), 2);
+
+        // After 30 seconds: retry, and pick up the new token once Entra ID recovers.
+        tokenStatus = 200;
+        clock.advance(Duration.ofSeconds(1));
+        assertEquals(supplier.get().credential, "aad-token-3");
+        assertEquals(tokenCalls.get(), 3);
+    }
+
+    @Test
+    public void rejectsNonBearerTokenType() {
+        tokenBodyOverride = "{\"token_type\":\"pop\",\"expires_in\":3600,\"access_token\":\"aad-token-x\"}";
+        IllegalStateException e = expectThrows(IllegalStateException.class, newSupplier()::get);
+        assertTrue(e.getCause().getMessage().contains("expected Bearer"), e.getCause().getMessage());
+    }
+
+    @Test
+    public void failsOnEmptyTokenFile() throws IOException {
+        Files.writeString(tokenFile, "\n");
+        IllegalStateException e = expectThrows(IllegalStateException.class, newSupplier()::get);
+        assertTrue(e.getCause().getMessage().contains("is empty"), e.getCause().getMessage());
+        assertEquals(tokenCalls.get(), 0);
+    }
+
+    @Test
     public void failsWhenFirstTokenRequestFails() {
         tokenStatus = 401;
         expectThrows(IllegalStateException.class, newSupplier()::get);
