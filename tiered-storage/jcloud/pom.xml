@@ -91,12 +91,6 @@
       <artifactId>aws-java-sdk-sts</artifactId>
     </dependency>
 
-    <!-- Parses Azure AD token responses for Azure workload identity -->
-    <dependency>
-      <groupId>com.fasterxml.jackson.core</groupId>
-      <artifactId>jackson-databind</artifactId>
-    </dependency>
-
     <dependency>
       <groupId>${project.groupId}</groupId>
       <artifactId>testmocks</artifactId>

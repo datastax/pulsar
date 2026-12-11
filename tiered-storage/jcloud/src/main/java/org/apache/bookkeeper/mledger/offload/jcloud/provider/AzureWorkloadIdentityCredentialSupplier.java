@@ -18,8 +18,10 @@
  */
 package org.apache.bookkeeper.mledger.offload.jcloud.provider;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
+import com.google.gson.JsonParser;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -68,7 +70,6 @@ public class AzureWorkloadIdentityCredentialSupplier implements Supplier<Credent
     // Refresh this long before expiry, so in-flight multipart uploads never carry an expired token.
     static final Duration REFRESH_MARGIN = Duration.ofMinutes(5);
     private static final Duration HTTP_TIMEOUT = Duration.ofSeconds(30);
-    private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private final String accountName;
     private final String clientId;
@@ -138,6 +139,14 @@ public class AzureWorkloadIdentityCredentialSupplier implements Supplier<Credent
         }
         try {
             fetchToken();
+        } catch (InterruptedException e) {
+            // Restore the flag so the caller (offload task, broker shutdown) still sees the interrupt.
+            Thread.currentThread().interrupt();
+            log.warn("Interrupted while getting an Azure workload identity token for storage account {}",
+                    accountName);
+            throw new IllegalStateException(
+                    "Interrupted while getting an Azure workload identity token for storage account " + accountName,
+                    e);
         } catch (Exception e) {
             if (accessToken != null && clock.instant().isBefore(expiresAt)) {
                 // The current token is inside the refresh margin but still valid: keep using it and retry
@@ -170,21 +179,47 @@ public class AzureWorkloadIdentityCredentialSupplier implements Supplier<Credent
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
         HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-        JsonNode json = MAPPER.readTree(response.body());
-        if (response.statusCode() != 200 || !json.hasNonNull("access_token")) {
+        JsonObject json = parseObject(response.body());
+        String token = stringField(json, "access_token");
+        if (response.statusCode() != 200 || token.isEmpty()) {
             // The error body carries error codes and messages only, never a token.
             throw new IOException("Azure AD token endpoint " + tokenEndpoint + " returned HTTP "
-                    + response.statusCode() + ": " + json.path("error").asText() + " "
-                    + json.path("error_description").asText());
+                    + response.statusCode() + ": " + stringField(json, "error") + " "
+                    + stringField(json, "error_description"));
         }
         Instant issuedAt = clock.instant();
-        long expiresIn = json.path("expires_in").asLong(0);
+        long expiresIn = longField(json, "expires_in");
         if (expiresIn <= 0) {
             throw new IOException("Azure AD token endpoint " + tokenEndpoint + " returned no expires_in");
         }
-        accessToken = json.get("access_token").asText();
+        accessToken = token;
         expiresAt = issuedAt.plusSeconds(expiresIn);
         log.info("Obtained an Azure workload identity token for storage account {} (client id {}), valid until {}",
                 accountName, clientId, expiresAt);
+    }
+
+    // A proxy or gateway can answer with HTML or an empty body; treat that as "no fields" so the
+    // error message still reports the HTTP status.
+    private static JsonObject parseObject(String body) {
+        try {
+            JsonElement element = JsonParser.parseString(body);
+            return element.isJsonObject() ? element.getAsJsonObject() : new JsonObject();
+        } catch (JsonParseException e) {
+            return new JsonObject();
+        }
+    }
+
+    private static String stringField(JsonObject json, String name) {
+        JsonElement value = json.get(name);
+        return value == null || !value.isJsonPrimitive() ? "" : value.getAsString();
+    }
+
+    private static long longField(JsonObject json, String name) {
+        try {
+            String value = stringField(json, name);
+            return value.isEmpty() ? 0 : Long.parseLong(value);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 }

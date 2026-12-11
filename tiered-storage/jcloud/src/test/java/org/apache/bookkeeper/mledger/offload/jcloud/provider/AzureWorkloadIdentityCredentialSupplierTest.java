@@ -42,6 +42,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jclouds.blobstore.BlobStore;
 import org.jclouds.domain.Credentials;
@@ -64,6 +66,8 @@ public class AzureWorkloadIdentityCredentialSupplierTest {
     private final List<String> storageAuthHeaders = new CopyOnWriteArrayList<>();
     private volatile int tokenStatus;
     private volatile long expiresIn;
+    private volatile String tokenBodyOverride;
+    private CountDownLatch releaseSlowToken;
 
     @BeforeMethod
     public void setUp() throws IOException {
@@ -72,12 +76,23 @@ public class AzureWorkloadIdentityCredentialSupplierTest {
         storageAuthHeaders.clear();
         tokenStatus = 200;
         expiresIn = 3600;
+        tokenBodyOverride = null;
+        releaseSlowToken = new CountDownLatch(1);
         clock = new MutableClock(Instant.parse("2026-12-09T00:00:00Z"));
         tokenFile = Files.createTempFile("azure-identity-token", "");
         Files.writeString(tokenFile, "k8s-sa-token-1\n");
 
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/" + TENANT + "/oauth2/v2.0/token", this::handleToken);
+        // Never answers until the test ends, so a token request stays in flight.
+        server.createContext("/slow-tenant/oauth2/v2.0/token", exchange -> {
+            try {
+                releaseSlowToken.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            send(exchange, 503, "");
+        });
         // Anything else is a storage request made by jclouds.
         server.createContext("/", this::handleStorage);
         server.start();
@@ -86,6 +101,7 @@ public class AzureWorkloadIdentityCredentialSupplierTest {
 
     @AfterMethod(alwaysRun = true)
     public void tearDown() throws IOException {
+        releaseSlowToken.countDown();
         server.stop(0);
         Files.deleteIfExists(tokenFile);
         System.clearProperty("jclouds.endpoint");
@@ -101,7 +117,7 @@ public class AzureWorkloadIdentityCredentialSupplierTest {
                     URLDecoder.decode(kv[1], StandardCharsets.UTF_8));
         }
         tokenForms.add(form);
-        String response = tokenStatus == 200
+        String response = tokenBodyOverride != null ? tokenBodyOverride : tokenStatus == 200
                 ? "{\"token_type\":\"Bearer\",\"expires_in\":" + expiresIn
                         + ",\"access_token\":\"aad-token-" + call + "\"}"
                 : "{\"error\":\"invalid_client\",\"error_description\":\"AADSTS700016: application not found\"}";
@@ -181,6 +197,28 @@ public class AzureWorkloadIdentityCredentialSupplierTest {
     public void failsWhenFirstTokenRequestFails() {
         tokenStatus = 401;
         expectThrows(IllegalStateException.class, newSupplier()::get);
+    }
+
+    @Test
+    public void reportsHttpStatusWhenErrorBodyIsNotJson() {
+        tokenStatus = 502;
+        tokenBodyOverride = "<html><body>Bad Gateway</body></html>";
+        IllegalStateException e = expectThrows(IllegalStateException.class, newSupplier()::get);
+        assertTrue(e.getCause().getMessage().contains("HTTP 502"), e.getCause().getMessage());
+    }
+
+    @Test
+    public void restoresInterruptFlagWhenInterrupted() {
+        AzureWorkloadIdentityCredentialSupplier supplier = new AzureWorkloadIdentityCredentialSupplier(ACCOUNT,
+                CLIENT, "slow-tenant", tokenFile, authorityHost, HttpClient.newHttpClient(), clock);
+        Thread.currentThread().interrupt();
+        try {
+            IllegalStateException e = expectThrows(IllegalStateException.class, supplier::get);
+            assertTrue(e.getCause() instanceof InterruptedException, String.valueOf(e.getCause()));
+            assertTrue(Thread.currentThread().isInterrupted(), "interrupt flag must be restored");
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     @Test
