@@ -17,17 +17,19 @@
 # under the License.
 #
 
-# Builds an image for testing tiered-storage offloader changes on a cluster. It starts from the image the cluster
-# already runs (BASE_IMAGE) and replaces only the jcloud offloader NAR with one built from this commit, so any
-# change in behaviour on the cluster comes from this commit. The image is pushed to ECR as
+# Builds an image for testing tiered-storage offloader changes on a cluster. It starts from the Luna image the
+# cluster already runs (BASE_IMAGE) and replaces only the jcloud offloader NAR with one built from this commit, so
+# any change in behaviour on the cluster comes from this commit. The image is pushed to ECR as
 # <ECR_REGISTRY>/<ECR_REPOSITORY>:<base image tag>-<short commit sha>.
+#
+# BASE_IMAGE is the public Docker Hub Luna image. The clusters' registry.cloud-tools.datastax.com/datastax/
+# astra-bases/astra-luna-streaming-all:<tag>.0 images are this image plus a label (see
+# riptano/astra-base-images datastax/astra-luna-streaming-all/Dockerfile.<tag>), so no registry login is needed.
 #
 # Runs on every push to a branch named offloader-image/**. workflow_dispatch is not used because GitHub only
 # offers it for workflows on the default branch.
 #
 # Repository settings:
-#   secrets BASE_IMAGE_REGISTRY_USERNAME, BASE_IMAGE_REGISTRY_PASSWORD
-#       pull access to the base image registry
 #   variable AWS_ECR_PUSH_ROLE_ARN
 #       an IAM role that trusts GitHub OIDC for this repository and can push to the ECR repository, or
 #   secrets AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
@@ -40,8 +42,7 @@ on:
       - "offloader-image/**"
 
 env:
-  BASE_IMAGE_REGISTRY: registry.cloud-tools.datastax.com
-  BASE_IMAGE: registry.cloud-tools.datastax.com/datastax/astra-bases/astra-luna-streaming-all:4.0.7_7.0
+  BASE_IMAGE: docker.io/datastax/lunastreaming-all:4.0.7_7
   AWS_REGION: us-east-2
   ECR_REGISTRY: 765730767431.dkr.ecr.us-east-2.amazonaws.com
   ECR_REPOSITORY: datastax/pulsar-ecr
@@ -77,13 +78,6 @@ jobs:
           mvn -B -ntp -pl tiered-storage/jcloud test \
             -Dtest='AzureWorkloadIdentityCredentialSupplierTest,GcpMetadataServerCredentialSupplierTest,JCloudBlobStoreProviderTest' \
             -Dsurefire.failIfNoSpecifiedTests=false -Dlicense.skip=true -Drat.skip=true -Dspotbugs.skip=true
-
-      - name: Log in to the base image registry
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ${{ env.BASE_IMAGE_REGISTRY }}
-          username: ${{ secrets.BASE_IMAGE_REGISTRY_USERNAME }}
-          password: ${{ secrets.BASE_IMAGE_REGISTRY_PASSWORD }}
 
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
