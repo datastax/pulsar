@@ -1,0 +1,150 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+# Builds an image for testing tiered-storage offloader changes on a cluster. It starts from the image the cluster
+# already runs (BASE_IMAGE) and replaces only the jcloud offloader NAR with one built from this commit, so any
+# change in behaviour on the cluster comes from this commit. The image is pushed to ECR as
+# <ECR_REGISTRY>/<ECR_REPOSITORY>:<base image tag>-<short commit sha>.
+#
+# Runs on every push to a branch named offloader-image/**. workflow_dispatch is not used because GitHub only
+# offers it for workflows on the default branch.
+#
+# Repository settings:
+#   secrets BASE_IMAGE_REGISTRY_USERNAME, BASE_IMAGE_REGISTRY_PASSWORD
+#       pull access to the base image registry
+#   variable AWS_ECR_PUSH_ROLE_ARN
+#       an IAM role that trusts GitHub OIDC for this repository and can push to the ECR repository, or
+#   secrets AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+#       an IAM user that can push to the ECR repository
+name: Build offloader test image
+
+on:
+  push:
+    branches:
+      - "offloader-image/**"
+
+env:
+  BASE_IMAGE_REGISTRY: registry.cloud-tools.datastax.com
+  BASE_IMAGE: registry.cloud-tools.datastax.com/datastax/astra-bases/astra-luna-streaming-all:4.0.7_7.0
+  AWS_REGION: us-east-2
+  ECR_REGISTRY: 765730767431.dkr.ecr.us-east-2.amazonaws.com
+  ECR_REPOSITORY: datastax/pulsar-ecr
+  MAVEN_OPTS: -Xss1500k -Xmx2048m -Daether.connector.http.reuseConnections=false -Daether.connector.requestTimeout=60000
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write # GitHub OIDC, only used when AWS_ECR_PUSH_ROLE_ARN is set
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: corretto
+          java-version: "21"
+          cache: maven
+
+      - name: Build the jcloud offloader NAR
+        run: |
+          mvn -B -ntp -pl tiered-storage/jcloud -am install -DskipTests \
+            -Dlicense.skip=true -Drat.skip=true -Dcheckstyle.skip=true -Dspotbugs.skip=true
+
+      - name: Run the offloader credential tests
+        run: |
+          mvn -B -ntp -pl tiered-storage/jcloud test \
+            -Dtest='AzureWorkloadIdentityCredentialSupplierTest,GcpMetadataServerCredentialSupplierTest,JCloudBlobStoreProviderTest' \
+            -Dsurefire.failIfNoSpecifiedTests=false -Dlicense.skip=true -Drat.skip=true -Dspotbugs.skip=true
+
+      - name: Log in to the base image registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.BASE_IMAGE_REGISTRY }}
+          username: ${{ secrets.BASE_IMAGE_REGISTRY_USERNAME }}
+          password: ${{ secrets.BASE_IMAGE_REGISTRY_PASSWORD }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          role-to-assume: ${{ vars.AWS_ECR_PUSH_ROLE_ARN }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+      - name: Log in to ECR
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+
+      - name: Build the image
+        id: build
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 "$BASE_IMAGE"
+
+          echo "Offloaders in the base image:"
+          docker run --rm --platform linux/amd64 --entrypoint ls "$BASE_IMAGE" -la /pulsar/offloaders
+          old_nars=$(docker run --rm --platform linux/amd64 --entrypoint sh "$BASE_IMAGE" \
+            -c 'ls /pulsar/offloaders/ | grep -c "^tiered-storage-jcloud-.*\.nar$" || true')
+          if [ "$old_nars" != "1" ]; then
+            echo "::error::Expected exactly one tiered-storage-jcloud NAR in /pulsar/offloaders of $BASE_IMAGE, found $old_nars"
+            exit 1
+          fi
+          base_user=$(docker inspect -f '{{.Config.User}}' "$BASE_IMAGE")
+
+          mkdir -p build-context
+          cp tiered-storage/jcloud/target/tiered-storage-jcloud-*.nar build-context/
+          nar=$(basename build-context/tiered-storage-jcloud-*.nar)
+          cat > build-context/Dockerfile <<EOF
+          FROM ${BASE_IMAGE}
+          USER root
+          RUN rm -f /pulsar/offloaders/tiered-storage-jcloud-*.nar
+          COPY --chmod=644 ${nar} /pulsar/offloaders/${nar}
+          USER ${base_user:-10000}
+          EOF
+          cat build-context/Dockerfile
+
+          image="${ECR_REGISTRY}/${ECR_REPOSITORY}:${BASE_IMAGE##*:}-${GITHUB_SHA::8}"
+          docker build --platform linux/amd64 \
+            --label org.opencontainers.image.source="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label org.opencontainers.image.revision="${GITHUB_SHA}" \
+            --label org.opencontainers.image.base.name="${BASE_IMAGE}" \
+            -t "$image" build-context
+
+          echo "Offloaders in the new image:"
+          docker run --rm --platform linux/amd64 --entrypoint ls "$image" -la /pulsar/offloaders
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Push the image
+        run: |
+          set -euo pipefail
+          docker push "${{ steps.build.outputs.image }}"
+          digest=$(docker inspect -f '{{index .RepoDigests 0}}' "${{ steps.build.outputs.image }}")
+          {
+            echo "### Offloader test image"
+            echo ""
+            echo "- Image: \`${{ steps.build.outputs.image }}\`"
+            echo "- Digest: \`${digest}\`"
+            echo "- Base: \`${BASE_IMAGE}\`"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
