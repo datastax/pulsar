@@ -114,23 +114,19 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
 
         @Override
         public BlobStore getBlobStore(TieredStorageConfiguration config) {
-            return BLOB_STORE_BUILDER.getBlobStore(config);
+            Properties extraOverrides = new Properties();
+            if (config.getProviderCredentials() instanceof GcpMetadataServerCredentialSupplier) {
+                // GKE workload identity: the supplier returns an OAuth access token, which jclouds sends as a
+                // bearer token instead of signing a JWT with a service account private key.
+                extraOverrides.setProperty(OAuthProperties.CREDENTIAL_TYPE,
+                        CredentialType.BEARER_TOKEN_CREDENTIALS.toString());
+            }
+            return buildBlobStore(config, extraOverrides);
         }
 
         @Override
         public void buildCredentials(TieredStorageConfiguration config) {
-            if (config.getCredentials() == null) {
-                try {
-                    String gcsKeyContent = Files.asCharSource(
-                            new File(config.getConfigProperty(GCS_ACCOUNT_KEY_FILE_FIELD)),
-                            Charset.defaultCharset()).read();
-                    config.setProviderCredentials(() -> new GoogleCredentialsFromJson(gcsKeyContent).get());
-                } catch (IOException ioe) {
-                    log.error("Cannot read GCS service account credentials file: {}",
-                            config.getConfigProperty("gcsManagedLedgerOffloadServiceAccountKeyFile"));
-                    throw new IllegalArgumentException(ioe);
-                }
-            }
+            buildGcsCredentials(config, System.getenv());
         }
     },
 
@@ -318,10 +314,15 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
         }
     };
 
-    static final BlobStoreBuilder BLOB_STORE_BUILDER = (TieredStorageConfiguration config) -> {
+    static final BlobStoreBuilder BLOB_STORE_BUILDER =
+            (TieredStorageConfiguration config) -> buildBlobStore(config, new Properties());
+
+    static BlobStore buildBlobStore(TieredStorageConfiguration config, Properties extraOverrides) {
         ContextBuilder contextBuilder = ContextBuilder.newBuilder(config.getProviderMetadata());
         ShadedJCloudsUtils.addStandardModules(contextBuilder);
-        contextBuilder.overrides(config.getOverrides());
+        Properties overrides = config.getOverrides();
+        overrides.putAll(extraOverrides);
+        contextBuilder.overrides(overrides);
 
         if (StringUtils.isNotEmpty(config.getServiceEndpoint())) {
             contextBuilder.endpoint(config.getServiceEndpoint());
@@ -338,8 +339,35 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
                     .buildView(BlobStoreContext.class)
                     .getBlobStore();
         }
+    }
 
-    };
+    /**
+     * Builds Google Cloud Storage credentials. A service account key file
+     * (gcsManagedLedgerOffloadServiceAccountKeyFile) takes precedence, so existing deployments behave as before.
+     * Without a key file, OAuth tokens come from the GCE/GKE metadata server, which serves the Google service
+     * account bound through GKE workload identity.
+     */
+    static void buildGcsCredentials(TieredStorageConfiguration config, Map<String, String> env) {
+        if (config.getCredentials() != null) {
+            return;
+        }
+        String keyFile = config.getConfigProperty(GCS_ACCOUNT_KEY_FILE_FIELD);
+        if (StringUtils.isBlank(keyFile)) {
+            GcpMetadataServerCredentialSupplier metadataServer =
+                    GcpMetadataServerCredentialSupplier.fromEnvironment(env);
+            log.info("No {} configured, using GCP metadata server credentials (GKE workload identity) from {}",
+                    GCS_ACCOUNT_KEY_FILE_FIELD, metadataServer.getTokenUri());
+            config.setProviderCredentials(metadataServer);
+            return;
+        }
+        try {
+            String gcsKeyContent = Files.asCharSource(new File(keyFile), Charset.defaultCharset()).read();
+            config.setProviderCredentials(() -> new GoogleCredentialsFromJson(gcsKeyContent).get());
+        } catch (IOException ioe) {
+            log.error("Cannot read GCS service account credentials file: {}", keyFile);
+            throw new IllegalArgumentException(ioe);
+        }
+    }
 
     static final CredentialBuilder AWS_CREDENTIAL_BUILDER = (TieredStorageConfiguration config) -> {
         if (config.getCredentials() == null) {
