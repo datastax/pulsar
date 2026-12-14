@@ -369,8 +369,7 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
             String gcsKeyContent = Files.asCharSource(new File(keyFile), Charset.defaultCharset()).read();
             config.setProviderCredentials(() -> new GoogleCredentialsFromJson(gcsKeyContent).get());
         } catch (IOException ioe) {
-            log.error("Cannot read GCS service account credentials file: {}", keyFile);
-            throw new IllegalArgumentException(ioe);
+            throw new IllegalArgumentException("Cannot read GCS service account credentials file: " + keyFile, ioe);
         }
     };
 

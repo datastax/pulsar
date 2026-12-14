@@ -26,6 +26,7 @@ import java.io.IOException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import lombok.extern.slf4j.Slf4j;
 import org.jclouds.domain.Credentials;
@@ -59,8 +60,8 @@ abstract class RefreshingTokenCredentialSupplier implements Supplier<Credentials
 
     protected final Clock clock;
 
-    private volatile CachedToken current;
-    private volatile Instant nextRefreshAttempt = Instant.MIN;
+    private final AtomicReference<CachedToken> current = new AtomicReference<>();
+    private final AtomicReference<Instant> nextRefreshAttempt = new AtomicReference<>(Instant.MIN);
 
     RefreshingTokenCredentialSupplier(Clock clock) {
         this.clock = clock;
@@ -79,10 +80,10 @@ abstract class RefreshingTokenCredentialSupplier implements Supplier<Credentials
 
     @Override
     public Credentials get() {
-        CachedToken token = current;
+        CachedToken token = current.get();
         if (needsRefresh(token)) {
             refresh();
-            token = current;
+            token = current.get();
         }
         return new BearerTokenCredentials(token.identity, token.value);
     }
@@ -93,17 +94,17 @@ abstract class RefreshingTokenCredentialSupplier implements Supplier<Credentials
             // No usable token: every request must try to get one.
             return true;
         }
-        return now.isAfter(token.expiresAt.minus(REFRESH_MARGIN)) && now.isAfter(nextRefreshAttempt);
+        return now.isAfter(token.expiresAt.minus(REFRESH_MARGIN)) && now.isAfter(nextRefreshAttempt.get());
     }
 
     private synchronized void refresh() {
         // Another thread may have refreshed while this one waited for the lock.
-        CachedToken previous = current;
+        CachedToken previous = current.get();
         if (!needsRefresh(previous)) {
             return;
         }
         Instant requestedAt = clock.instant();
-        nextRefreshAttempt = requestedAt.plus(MIN_REFRESH_INTERVAL);
+        nextRefreshAttempt.set(requestedAt.plus(MIN_REFRESH_INTERVAL));
         try {
             // Problems with the response are reported as IOException, like transport errors, so that both go
             // through the handling below: keep a still-valid token, otherwise fail with IllegalStateException.
@@ -121,12 +122,11 @@ abstract class RefreshingTokenCredentialSupplier implements Supplier<Credentials
             // 5.1; Entra ID v2.0 token endpoint; GCE/GKE metadata server). Counting it from before the request
             // was sent errs on the early side.
             Instant expiresAt = requestedAt.plusSeconds(token.expiresInSeconds);
-            current = new CachedToken(token.identity, token.value, expiresAt);
+            current.set(new CachedToken(token.identity, token.value, expiresAt));
             log.info("Obtained {}, valid until {}", describe(), expiresAt);
         } catch (InterruptedException e) {
             // Restore the flag so the caller (offload task, broker shutdown) still sees the interrupt.
             Thread.currentThread().interrupt();
-            log.warn("Interrupted while getting {}", describe());
             throw new IllegalStateException("Interrupted while getting " + describe(), e);
         } catch (Exception e) {
             if (previous != null && clock.instant().isBefore(previous.expiresAt)) {
