@@ -114,19 +114,12 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
 
         @Override
         public BlobStore getBlobStore(TieredStorageConfiguration config) {
-            Properties extraOverrides = new Properties();
-            if (config.getProviderCredentials() instanceof GcpMetadataServerCredentialSupplier) {
-                // GKE workload identity: the supplier returns an OAuth access token, which jclouds sends as a
-                // bearer token instead of signing a JWT with a service account private key.
-                extraOverrides.setProperty(OAuthProperties.CREDENTIAL_TYPE,
-                        CredentialType.BEARER_TOKEN_CREDENTIALS.toString());
-            }
-            return buildBlobStore(config, extraOverrides);
+            return BLOB_STORE_BUILDER.getBlobStore(config);
         }
 
         @Override
         public void buildCredentials(TieredStorageConfiguration config) {
-            buildGcsCredentials(config, System.getenv());
+            GCS_CREDENTIAL_BUILDER.buildCredentials(config, System.getenv());
         }
     },
 
@@ -314,14 +307,15 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
         }
     };
 
-    static final BlobStoreBuilder BLOB_STORE_BUILDER =
-            (TieredStorageConfiguration config) -> buildBlobStore(config, new Properties());
-
-    static BlobStore buildBlobStore(TieredStorageConfiguration config, Properties extraOverrides) {
+    static final BlobStoreBuilder BLOB_STORE_BUILDER = (TieredStorageConfiguration config) -> {
         ContextBuilder contextBuilder = ContextBuilder.newBuilder(config.getProviderMetadata());
         ShadedJCloudsUtils.addStandardModules(contextBuilder);
         Properties overrides = config.getOverrides();
-        overrides.putAll(extraOverrides);
+        if (config.getProviderCredentials() instanceof GcpMetadataServerCredentialSupplier) {
+            // GKE workload identity: the supplier returns an OAuth access token, which jclouds must send as a
+            // bearer token instead of signing a JWT with a service account private key.
+            overrides.setProperty(OAuthProperties.CREDENTIAL_TYPE, CredentialType.BEARER_TOKEN_CREDENTIALS.toString());
+        }
         contextBuilder.overrides(overrides);
 
         if (StringUtils.isNotEmpty(config.getServiceEndpoint())) {
@@ -339,6 +333,14 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
                     .buildView(BlobStoreContext.class)
                     .getBlobStore();
         }
+    };
+
+    /**
+     * Builds credentials from the configuration and the process environment. The environment is a parameter so
+     * that tests can supply it.
+     */
+    interface EnvironmentCredentialBuilder {
+        void buildCredentials(TieredStorageConfiguration config, Map<String, String> env);
     }
 
     /**
@@ -347,7 +349,10 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
      * Without a key file, OAuth tokens come from the GCE/GKE metadata server, which serves the Google service
      * account bound through GKE workload identity.
      */
-    static void buildGcsCredentials(TieredStorageConfiguration config, Map<String, String> env) {
+    static final EnvironmentCredentialBuilder GCS_CREDENTIAL_BUILDER = (config, env) -> {
+        // getCredentials() is the plain getter (getProviderCredentials() builds on demand): non-null means the
+        // credentials were already built or set, so there is nothing to do. This is the same guard the other
+        // builders use; it says nothing about the key file.
         if (config.getCredentials() != null) {
             return;
         }
@@ -367,7 +372,7 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
             log.error("Cannot read GCS service account credentials file: {}", keyFile);
             throw new IllegalArgumentException(ioe);
         }
-    }
+    };
 
     static final CredentialBuilder AWS_CREDENTIAL_BUILDER = (TieredStorageConfiguration config) -> {
         if (config.getCredentials() == null) {
@@ -436,11 +441,7 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
      * precedence, so existing deployments behave as before. Without a key, Azure workload identity is used when
      * the Azure Workload Identity webhook has injected its variables into the pod.
      */
-    interface AzureCredentialBuilder {
-        void buildCredentials(TieredStorageConfiguration config, Map<String, String> env);
-    }
-
-    static final AzureCredentialBuilder AZURE_CREDENTIAL_BUILDER = (config, env) -> {
+    static final EnvironmentCredentialBuilder AZURE_CREDENTIAL_BUILDER = (config, env) -> {
         String accountName = env.get("AZURE_STORAGE_ACCOUNT");
         if (StringUtils.isEmpty(accountName)) {
             throw new IllegalArgumentException("Couldn't get the azure storage account.");
