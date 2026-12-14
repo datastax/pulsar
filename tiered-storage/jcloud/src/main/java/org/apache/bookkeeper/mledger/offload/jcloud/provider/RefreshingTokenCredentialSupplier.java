@@ -59,9 +59,7 @@ abstract class RefreshingTokenCredentialSupplier implements Supplier<Credentials
 
     protected final Clock clock;
 
-    private volatile String identity;
-    private volatile String accessToken;
-    private volatile Instant expiresAt = Instant.MIN;
+    private volatile CachedToken current;
     private volatile Instant nextRefreshAttempt = Instant.MIN;
 
     RefreshingTokenCredentialSupplier(Clock clock) {
@@ -81,24 +79,27 @@ abstract class RefreshingTokenCredentialSupplier implements Supplier<Credentials
 
     @Override
     public Credentials get() {
-        if (needsRefresh()) {
+        CachedToken token = current;
+        if (needsRefresh(token)) {
             refresh();
+            token = current;
         }
-        return new BearerTokenCredentials(identity, accessToken);
+        return new BearerTokenCredentials(token.identity, token.value);
     }
 
-    private boolean needsRefresh() {
+    private boolean needsRefresh(CachedToken token) {
         Instant now = clock.instant();
-        if (accessToken == null || now.isAfter(expiresAt)) {
+        if (token == null || now.isAfter(token.expiresAt)) {
             // No usable token: every request must try to get one.
             return true;
         }
-        return now.isAfter(expiresAt.minus(REFRESH_MARGIN)) && now.isAfter(nextRefreshAttempt);
+        return now.isAfter(token.expiresAt.minus(REFRESH_MARGIN)) && now.isAfter(nextRefreshAttempt);
     }
 
     private synchronized void refresh() {
         // Another thread may have refreshed while this one waited for the lock.
-        if (!needsRefresh()) {
+        CachedToken previous = current;
+        if (!needsRefresh(previous)) {
             return;
         }
         Instant requestedAt = clock.instant();
@@ -116,12 +117,11 @@ abstract class RefreshingTokenCredentialSupplier implements Supplier<Credentials
                 throw new IOException("The token response for " + describe() + " has expires_in "
                         + token.expiresInSeconds + ", expected a positive number of seconds");
             }
-            identity = token.identity;
-            accessToken = token.value;
             // expires_in is the token's remaining lifetime in seconds, not an epoch timestamp (RFC 6749 section
             // 5.1; Entra ID v2.0 token endpoint; GCE/GKE metadata server). Counting it from before the request
             // was sent errs on the early side.
-            expiresAt = requestedAt.plusSeconds(token.expiresInSeconds);
+            Instant expiresAt = requestedAt.plusSeconds(token.expiresInSeconds);
+            current = new CachedToken(token.identity, token.value, expiresAt);
             log.info("Obtained {}, valid until {}", describe(), expiresAt);
         } catch (InterruptedException e) {
             // Restore the flag so the caller (offload task, broker shutdown) still sees the interrupt.
@@ -129,13 +129,31 @@ abstract class RefreshingTokenCredentialSupplier implements Supplier<Credentials
             log.warn("Interrupted while getting {}", describe());
             throw new IllegalStateException("Interrupted while getting " + describe(), e);
         } catch (Exception e) {
-            if (accessToken != null && clock.instant().isBefore(expiresAt)) {
+            if (previous != null && clock.instant().isBefore(previous.expiresAt)) {
                 // The current token is inside the refresh margin but still valid: keep using it rather than
                 // failing offload on a transient identity provider error.
-                log.warn("Failed to refresh {}, the current token is valid until {}", describe(), expiresAt, e);
+                log.warn("Failed to refresh {}, the current token is valid until {}", describe(), previous.expiresAt,
+                        e);
                 return;
             }
             throw new IllegalStateException("Failed to get " + describe(), e);
+        }
+    }
+
+    private static final class CachedToken {
+        final String identity;
+        final String value;
+        final Instant expiresAt;
+
+        CachedToken(String identity, String value, Instant expiresAt) {
+            this.identity = identity;
+            this.value = value;
+            this.expiresAt = expiresAt;
+        }
+
+        @Override
+        public String toString() {
+            return "CachedToken[identity=" + identity + ", expiresAt=" + expiresAt + ", value=<redacted>]";
         }
     }
 
