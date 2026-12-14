@@ -54,7 +54,11 @@ public class GcpMetadataServerCredentialSupplier extends RefreshingTokenCredenti
     private final URI tokenUri;
     private final URI emailUri;
     private final HttpClient httpClient;
-    private volatile String email;
+    // Fetched with the first token rather than in the constructor: the supplier is created when the offloader
+    // is configured, and a network call there would fail broker startup on a transient metadata server error
+    // instead of going through the token retry handling. Only read and written while the refresh lock is held
+    // (fetchToken, and describe from within refresh), so it needs no volatile.
+    private String email;
 
     GcpMetadataServerCredentialSupplier(String metadataHost, HttpClient httpClient, Clock clock) {
         super(clock);
@@ -94,12 +98,10 @@ public class GcpMetadataServerCredentialSupplier extends RefreshingTokenCredenti
             }
             email = serviceAccount;
         }
-        JsonObject json = parseObject(get(tokenUri));
-        String token = stringField(json, "access_token");
-        if (token.isEmpty()) {
-            throw new IOException("GCP metadata server " + tokenUri + " returned no access_token");
-        }
-        return new Token(email, stringField(json, "token_type"), token, longField(json, "expires_in"));
+        String source = "GCP metadata server " + tokenUri;
+        JsonObject json = parseTokenResponse(get(tokenUri), source);
+        return new Token(email, requiredString(json, "token_type", source),
+                requiredString(json, "access_token", source), requiredLong(json, "expires_in", source));
     }
 
     private String get(URI uri) throws IOException, InterruptedException {

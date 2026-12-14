@@ -61,6 +61,7 @@ public class GcpMetadataServerCredentialSupplierTest {
     private final List<String> metadataFlavorHeaders = new CopyOnWriteArrayList<>();
     private final List<String> storageAuthHeaders = new CopyOnWriteArrayList<>();
     private volatile int tokenStatus;
+    private volatile String tokenBodyOverride;
     private volatile String email;
 
     @BeforeMethod
@@ -70,6 +71,7 @@ public class GcpMetadataServerCredentialSupplierTest {
         metadataFlavorHeaders.clear();
         storageAuthHeaders.clear();
         tokenStatus = 200;
+        tokenBodyOverride = null;
         email = EMAIL;
         clock = new MutableClock(Instant.parse("2026-12-11T00:00:00Z"));
 
@@ -82,7 +84,9 @@ public class GcpMetadataServerCredentialSupplierTest {
         server.createContext(SA_PATH + "token", exchange -> {
             int call = tokenCalls.incrementAndGet();
             metadataFlavorHeaders.add(exchange.getRequestHeaders().getFirst("Metadata-Flavor"));
-            if (tokenStatus == 200) {
+            if (tokenBodyOverride != null) {
+                send(exchange, tokenStatus, tokenBodyOverride);
+            } else if (tokenStatus == 200) {
                 send(exchange, 200, "{\"access_token\":\"gcp-token-" + call
                         + "\",\"expires_in\":3599,\"token_type\":\"Bearer\"}");
             } else {
@@ -163,6 +167,29 @@ public class GcpMetadataServerCredentialSupplierTest {
     }
 
     @Test
+    public void rejectsTokenResponseThatIsNotJsonWithoutEchoingIt() {
+        tokenBodyOverride = "<html>gcp-token-x</html>";
+        IllegalStateException e = expectThrows(IllegalStateException.class, newSupplier()::get);
+        assertTrue(e.getCause().getMessage().contains("not a JSON object"), e.getCause().getMessage());
+        assertFalse(e.getCause().getMessage().contains("gcp-token-x"), e.getCause().getMessage());
+    }
+
+    @Test
+    public void rejectsTokenResponseWithoutAccessToken() {
+        tokenBodyOverride = "{\"expires_in\":3599,\"token_type\":\"Bearer\"}";
+        IllegalStateException e = expectThrows(IllegalStateException.class, newSupplier()::get);
+        assertTrue(e.getCause().getMessage().contains("without access_token"), e.getCause().getMessage());
+    }
+
+    @Test
+    public void credentialsToStringDoesNotExposeToken() {
+        Credentials credentials = newSupplier().get();
+        assertEquals(credentials.credential, "gcp-token-1");
+        assertFalse(credentials.toString().contains("gcp-token-1"), credentials.toString());
+        assertTrue(credentials.toString().contains(EMAIL), credentials.toString());
+    }
+
+    @Test
     public void acceptsWorkloadIdentityPrincipalWithoutServiceAccount() {
         email = "my-project.svc.id.goog";
         assertEquals(newSupplier().get().identity, "my-project.svc.id.goog");
@@ -186,7 +213,7 @@ public class GcpMetadataServerCredentialSupplierTest {
             Files.writeString(keyFile, "{}");
             TieredStorageConfiguration config = gcsConfig(keyFile.toString());
 
-            JCloudBlobStoreProvider.buildGcsCredentials(config, new HashMap<>());
+            JCloudBlobStoreProvider.GCS_CREDENTIAL_BUILDER.buildCredentials(config, new HashMap<>());
 
             assertFalse(config.getProviderCredentials() instanceof GcpMetadataServerCredentialSupplier);
             assertEquals(tokenCalls.get(), 0);
@@ -199,7 +226,7 @@ public class GcpMetadataServerCredentialSupplierTest {
     public void gcsCredentialsUseMetadataServerWithoutKeyFile() {
         TieredStorageConfiguration config = gcsConfig(null);
 
-        JCloudBlobStoreProvider.buildGcsCredentials(config, new HashMap<>());
+        JCloudBlobStoreProvider.GCS_CREDENTIAL_BUILDER.buildCredentials(config, new HashMap<>());
 
         assertTrue(config.getProviderCredentials() instanceof GcpMetadataServerCredentialSupplier);
     }
@@ -208,7 +235,7 @@ public class GcpMetadataServerCredentialSupplierTest {
     public void gcsCredentialsFailForMissingKeyFile() {
         TieredStorageConfiguration config = gcsConfig("/does/not/exist.json");
         expectThrows(IllegalArgumentException.class,
-                () -> JCloudBlobStoreProvider.buildGcsCredentials(config, new HashMap<>()));
+                () -> JCloudBlobStoreProvider.GCS_CREDENTIAL_BUILDER.buildCredentials(config, new HashMap<>()));
     }
 
     /**

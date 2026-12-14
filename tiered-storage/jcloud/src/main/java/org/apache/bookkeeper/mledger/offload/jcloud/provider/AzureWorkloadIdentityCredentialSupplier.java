@@ -44,6 +44,14 @@ import org.apache.commons.lang3.StringUtils;
  * name. jclouds sends it as a bearer token when the azureblob provider runs in AZURE_AD mode.
  * </p>
  * <p>
+ * Two tokens are involved. The input is the pod's projected Kubernetes service account token, read from
+ * AZURE_FEDERATED_TOKEN_FILE: a JWT issued and signed by the cluster's OIDC issuer, with this pod's service account
+ * as its subject. The output is the Azure AD access token for Azure Storage. The managed identity has a federated
+ * credential that trusts that issuer and subject, so Azure AD accepts the service account token in place of a
+ * client secret (the OAuth 2.0 client credentials grant with a client assertion, RFC 7523). This is what
+ * azure-identity's WorkloadIdentityCredential does.
+ * </p>
+ * <p>
  * The token file is re-read on every refresh, because the kubelet rotates it. Caching, refresh and response
  * checks shared with other clouds are in {@link RefreshingTokenCredentialSupplier}.
  * </p>
@@ -56,6 +64,8 @@ public class AzureWorkloadIdentityCredentialSupplier extends RefreshingTokenCred
     static final String ENV_AUTHORITY_HOST = "AZURE_AUTHORITY_HOST";
     static final String DEFAULT_AUTHORITY_HOST = "https://login.microsoftonline.com/";
     static final String STORAGE_SCOPE = "https://storage.azure.com/.default";
+    // Fixed value defined by RFC 7523 section 2.2: tells Azure AD that client_assertion is a JWT that authenticates
+    // the client. It is not a secret and does not identify the server.
     static final String CLIENT_ASSERTION_TYPE = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
 
     private final String accountName;
@@ -111,16 +121,19 @@ public class AzureWorkloadIdentityCredentialSupplier extends RefreshingTokenCred
 
     @Override
     protected Token fetchToken() throws IOException, InterruptedException {
-        String assertion = Files.readString(tokenFile, StandardCharsets.UTF_8).trim();
-        if (assertion.isEmpty()) {
-            throw new IOException("The federated token file " + tokenFile + " is empty");
+        // The Kubernetes service account token is our proof of identity to Azure AD (the client assertion). It is
+        // not the token we are asking for. Read it on every request: the kubelet rotates the file.
+        String serviceAccountToken = Files.readString(tokenFile, StandardCharsets.UTF_8).trim();
+        if (serviceAccountToken.isEmpty()) {
+            throw new IOException("The Kubernetes service account token file " + tokenFile
+                    + " (AZURE_FEDERATED_TOKEN_FILE) is empty, so there is no client assertion for Azure AD");
         }
         Map<String, String> form = new LinkedHashMap<>();
         form.put("grant_type", "client_credentials");
         form.put("client_id", clientId);
         form.put("scope", STORAGE_SCOPE);
         form.put("client_assertion_type", CLIENT_ASSERTION_TYPE);
-        form.put("client_assertion", assertion);
+        form.put("client_assertion", serviceAccountToken);
         String body = form.entrySet().stream()
                 .map(e -> URLEncoder.encode(e.getKey(), StandardCharsets.UTF_8) + "="
                         + URLEncoder.encode(e.getValue(), StandardCharsets.UTF_8))
@@ -132,14 +145,15 @@ public class AzureWorkloadIdentityCredentialSupplier extends RefreshingTokenCred
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
         HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-        JsonObject json = parseObject(response.body());
-        String token = stringField(json, "access_token");
-        if (response.statusCode() != 200 || token.isEmpty()) {
-            // The error body carries error codes and messages only, never a token.
-            throw new IOException("Azure AD token endpoint " + tokenEndpoint + " returned HTTP "
-                    + response.statusCode() + ": " + stringField(json, "error") + " "
-                    + stringField(json, "error_description"));
+        String source = "Azure AD token endpoint " + tokenEndpoint;
+        if (response.statusCode() != 200) {
+            // Only the error code and description of the error body are reported; error bodies carry no token.
+            JsonObject error = parseErrorResponse(response.body());
+            throw new IOException(source + " returned HTTP " + response.statusCode() + ": "
+                    + optionalString(error, "error") + " " + optionalString(error, "error_description"));
         }
-        return new Token(accountName, stringField(json, "token_type"), token, longField(json, "expires_in"));
+        JsonObject json = parseTokenResponse(response.body(), source);
+        return new Token(accountName, requiredString(json, "token_type", source),
+                requiredString(json, "access_token", source), requiredLong(json, "expires_in", source));
     }
 }

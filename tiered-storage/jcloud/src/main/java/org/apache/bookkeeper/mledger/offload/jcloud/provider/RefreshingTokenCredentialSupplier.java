@@ -39,6 +39,11 @@ import org.jclouds.domain.Credentials;
  * fails while the current token is still valid, the current token keeps being used and the refresh is retried at
  * most every {@link #MIN_REFRESH_INTERVAL}.
  * </p>
+ * <p>
+ * Tokens are never written to logs or exception messages: the {@link Credentials} returned by {@link #get()} and
+ * {@link Token} redact the token in {@code toString()}, and error messages only carry HTTP status codes and the
+ * error fields of failed token responses.
+ * </p>
  */
 @Slf4j
 abstract class RefreshingTokenCredentialSupplier implements Supplier<Credentials> {
@@ -70,6 +75,7 @@ abstract class RefreshingTokenCredentialSupplier implements Supplier<Credentials
 
     /**
      * Describes the token for log and error messages, e.g. "an Azure workload identity token for storage account x".
+     * Must not contain the token or any other secret.
      */
     protected abstract String describe();
 
@@ -78,16 +84,16 @@ abstract class RefreshingTokenCredentialSupplier implements Supplier<Credentials
         if (needsRefresh()) {
             refresh();
         }
-        return new Credentials(identity, accessToken);
+        return new BearerTokenCredentials(identity, accessToken);
     }
 
     private boolean needsRefresh() {
         Instant now = clock.instant();
-        if (accessToken == null || !now.isBefore(expiresAt)) {
+        if (accessToken == null || now.isAfter(expiresAt)) {
             // No usable token: every request must try to get one.
             return true;
         }
-        return !now.isBefore(expiresAt.minus(REFRESH_MARGIN)) && !now.isBefore(nextRefreshAttempt);
+        return now.isAfter(expiresAt.minus(REFRESH_MARGIN)) && now.isAfter(nextRefreshAttempt);
     }
 
     private synchronized void refresh() {
@@ -98,6 +104,8 @@ abstract class RefreshingTokenCredentialSupplier implements Supplier<Credentials
         Instant requestedAt = clock.instant();
         nextRefreshAttempt = requestedAt.plus(MIN_REFRESH_INTERVAL);
         try {
+            // Problems with the response are reported as IOException, like transport errors, so that both go
+            // through the handling below: keep a still-valid token, otherwise fail with IllegalStateException.
             Token token = fetchToken();
             if (!"Bearer".equalsIgnoreCase(token.type)) {
                 // jclouds sends the token as "Authorization: Bearer"; any other type would be rejected by storage.
@@ -105,10 +113,14 @@ abstract class RefreshingTokenCredentialSupplier implements Supplier<Credentials
                         + "', expected Bearer");
             }
             if (token.expiresInSeconds <= 0) {
-                throw new IOException("The token response for " + describe() + " has no expires_in");
+                throw new IOException("The token response for " + describe() + " has expires_in "
+                        + token.expiresInSeconds + ", expected a positive number of seconds");
             }
             identity = token.identity;
             accessToken = token.value;
+            // expires_in is the token's remaining lifetime in seconds, not an epoch timestamp (RFC 6749 section
+            // 5.1; Entra ID v2.0 token endpoint; GCE/GKE metadata server). Counting it from before the request
+            // was sent errs on the early side.
             expiresAt = requestedAt.plusSeconds(token.expiresInSeconds);
             log.info("Obtained {}, valid until {}", describe(), expiresAt);
         } catch (InterruptedException e) {
@@ -142,30 +154,79 @@ abstract class RefreshingTokenCredentialSupplier implements Supplier<Credentials
             this.value = value;
             this.expiresInSeconds = expiresInSeconds;
         }
+
+        @Override
+        public String toString() {
+            return "Token[identity=" + identity + ", type=" + type + ", expiresInSeconds=" + expiresInSeconds
+                    + ", value=<redacted>]";
+        }
     }
 
-    // A proxy or gateway can answer with HTML or an empty body; treat that as "no fields" so error messages
-    // still report the HTTP status.
-    static JsonObject parseObject(String body) {
+    /**
+     * jclouds {@link Credentials#toString()} prints the credential, which here is a bearer token. Redact it, so a
+     * log line or exception that formats the credentials (ours, jclouds' or a caller's) cannot leak the token.
+     */
+    static final class BearerTokenCredentials extends Credentials {
+        BearerTokenCredentials(String identity, String token) {
+            super(identity, token);
+        }
+
+        @Override
+        public String toString() {
+            return "[identity=" + identity + ", credential=<redacted>]";
+        }
+    }
+
+    /**
+     * Parses a successful token response. The body is not included in the error, because it may hold a token.
+     */
+    static JsonObject parseTokenResponse(String body, String source) throws IOException {
         try {
             JsonElement element = JsonParser.parseString(body);
-            return element.isJsonObject() ? element.getAsJsonObject() : new JsonObject();
+            if (element != null && element.isJsonObject()) {
+                return element.getAsJsonObject();
+            }
+        } catch (JsonParseException e) {
+            // reported below
+        }
+        throw new IOException(source + " returned a response that is not a JSON object");
+    }
+
+    /**
+     * Parses the body of a failed token request, only to put its error fields into an exception message. A proxy or
+     * gateway can answer with HTML or an empty body; that gives no fields, so the message still has the HTTP status.
+     */
+    static JsonObject parseErrorResponse(String body) {
+        try {
+            JsonElement element = JsonParser.parseString(body);
+            return element != null && element.isJsonObject() ? element.getAsJsonObject() : new JsonObject();
         } catch (JsonParseException e) {
             return new JsonObject();
         }
     }
 
-    static String stringField(JsonObject json, String name) {
+    /**
+     * Returns an optional string field, or "" if it is missing. Only for error fields of failed responses.
+     */
+    static String optionalString(JsonObject json, String name) {
         JsonElement value = json.get(name);
         return value == null || !value.isJsonPrimitive() ? "" : value.getAsString();
     }
 
-    static long longField(JsonObject json, String name) {
+    static String requiredString(JsonObject json, String name, String source) throws IOException {
+        String value = optionalString(json, name);
+        if (value.isEmpty()) {
+            throw new IOException(source + " returned a token response without " + name);
+        }
+        return value;
+    }
+
+    static long requiredLong(JsonObject json, String name, String source) throws IOException {
+        String value = requiredString(json, name, source);
         try {
-            String value = stringField(json, name);
-            return value.isEmpty() ? 0 : Long.parseLong(value);
+            return Long.parseLong(value);
         } catch (NumberFormatException e) {
-            return 0;
+            throw new IOException(source + " returned a token response with a non-numeric " + name);
         }
     }
 }

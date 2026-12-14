@@ -19,6 +19,7 @@
 package org.apache.bookkeeper.mledger.offload.jcloud.provider;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
@@ -166,13 +167,14 @@ public class AzureWorkloadIdentityCredentialSupplierTest {
         AzureWorkloadIdentityCredentialSupplier supplier = newSupplier();
         assertEquals(supplier.get().credential, "aad-token-1");
 
-        clock.advance(Duration.ofMinutes(54));
+        // expires_in 3600: the refresh margin starts at 55 minutes.
+        clock.advance(Duration.ofMinutes(55));
         assertEquals(supplier.get().credential, "aad-token-1");
         assertEquals(tokenCalls.get(), 1);
 
         // Inside the 5 minute margin: refresh, re-reading the rotated token file.
         Files.writeString(tokenFile, "k8s-sa-token-2");
-        clock.advance(Duration.ofMinutes(1));
+        clock.advance(Duration.ofSeconds(1));
         assertEquals(supplier.get().credential, "aad-token-2");
         assertEquals(tokenCalls.get(), 2);
         assertEquals(tokenForms.get(1).get("client_assertion"), "k8s-sa-token-2");
@@ -210,7 +212,7 @@ public class AzureWorkloadIdentityCredentialSupplierTest {
 
         // After 30 seconds: retry, and pick up the new token once Entra ID recovers.
         tokenStatus = 200;
-        clock.advance(Duration.ofSeconds(1));
+        clock.advance(Duration.ofSeconds(2));
         assertEquals(supplier.get().credential, "aad-token-3");
         assertEquals(tokenCalls.get(), 3);
     }
@@ -220,6 +222,48 @@ public class AzureWorkloadIdentityCredentialSupplierTest {
         tokenBodyOverride = "{\"token_type\":\"pop\",\"expires_in\":3600,\"access_token\":\"aad-token-x\"}";
         IllegalStateException e = expectThrows(IllegalStateException.class, newSupplier()::get);
         assertTrue(e.getCause().getMessage().contains("expected Bearer"), e.getCause().getMessage());
+    }
+
+    @Test
+    public void rejectsSuccessResponseThatIsNotJsonWithoutEchoingIt() {
+        tokenBodyOverride = "access_token=aad-token-x&expires_in=3600";
+        IllegalStateException e = expectThrows(IllegalStateException.class, newSupplier()::get);
+        assertTrue(e.getCause().getMessage().contains("not a JSON object"), e.getCause().getMessage());
+        assertFalse(e.getCause().getMessage().contains("aad-token-x"), e.getCause().getMessage());
+    }
+
+    @Test
+    public void rejectsResponseWithoutExpiresIn() {
+        tokenBodyOverride = "{\"token_type\":\"Bearer\",\"access_token\":\"aad-token-x\"}";
+        IllegalStateException e = expectThrows(IllegalStateException.class, newSupplier()::get);
+        assertTrue(e.getCause().getMessage().contains("without expires_in"), e.getCause().getMessage());
+    }
+
+    @Test
+    public void rejectsNonNumericExpiresIn() {
+        tokenBodyOverride = "{\"token_type\":\"Bearer\",\"expires_in\":\"soon\",\"access_token\":\"t\"}";
+        IllegalStateException e = expectThrows(IllegalStateException.class, newSupplier()::get);
+        assertTrue(e.getCause().getMessage().contains("non-numeric expires_in"), e.getCause().getMessage());
+    }
+
+    @Test
+    public void expiresInIsSecondsFromNowNotAnEpoch() {
+        expiresIn = 600;
+        AzureWorkloadIdentityCredentialSupplier supplier = newSupplier();
+        assertEquals(supplier.get().credential, "aad-token-1");
+        // 600 seconds, minus the 5 minute refresh margin: cached for 5 minutes, refreshed just after.
+        clock.advance(Duration.ofMinutes(5));
+        assertEquals(supplier.get().credential, "aad-token-1");
+        clock.advance(Duration.ofSeconds(1));
+        assertEquals(supplier.get().credential, "aad-token-2");
+    }
+
+    @Test
+    public void credentialsToStringDoesNotExposeToken() {
+        Credentials credentials = newSupplier().get();
+        assertEquals(credentials.credential, "aad-token-1");
+        assertFalse(credentials.toString().contains("aad-token-1"), credentials.toString());
+        assertTrue(credentials.toString().contains(ACCOUNT), credentials.toString());
     }
 
     @Test
