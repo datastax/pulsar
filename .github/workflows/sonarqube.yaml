@@ -80,9 +80,34 @@ jobs:
         run: |
           echo "$TRUSTSTORE_B64" | base64 --decode > "${{ env.TRUSTSTORE_PATH }}"
 
-      # Produce .class files required by SonarQube's Java bytecode analyser.
+      # Produce .class files required by SonarQube's Java bytecode analyser. Install (rather than package) so that
+      # the coverage step below can build a single module against the other modules' freshly built artifacts.
       - name: Build
-        run: mvn -B package -DskipTests --no-transfer-progress
+        run: mvn -B install -DskipTests --no-transfer-progress
+
+      # Pull requests only: run the test classes the PR adds or changes with the JaCoCo agent, and build an XML
+      # coverage report, so that the "coverage on new code" condition of the quality gate has data. Without a
+      # report SonarQube counts every new line as uncovered. The full test suite runs in Pulsar CI; this step only
+      # feeds the quality gate, so a test failure is reported as a warning and does not fail the scan.
+      - name: Run changed tests with coverage
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          changed=$(git diff --name-only --diff-filter=AM "origin/${BASE_REF}...HEAD" \
+                    | grep -E '/src/test/java/.*Test\.java$' || true)
+          if [ -z "$changed" ]; then
+            echo "No test classes added or changed in this pull request, so no coverage report"
+            exit 0
+          fi
+          modules=$(echo "$changed" | sed 's#/src/test/java/.*##' | sort -u | paste -sd, -)
+          tests=$(echo "$changed" | xargs -n1 basename | sed 's/\.java$//' | sort -u | paste -sd, -)
+          echo "Modules: $modules"
+          echo "Tests: $tests"
+          mvn -B -Pcoverage test -pl "$modules" -Dtest="$tests" -Dsurefire.failIfNoSpecifiedTests=false \
+              -Dcheckstyle.skip -Dspotbugs.skip -Dlicense.skip --no-transfer-progress \
+            || echo "::warning::Some tests failed; coverage is reported from the tests that ran"
+          ./build/pulsar_ci_tool.sh create_test_coverage_report
 
       # Pinned to v8.2.1 (SHA: 22918119ff8e1ca75a623e15c8296b6ea4fbe28f).
       - name: Run SonarQube scan
@@ -98,6 +123,7 @@ jobs:
             -D sonar.sources=.
             -D sonar.exclusions=**/proto/**,**/shade/**,**/shaded/**,**/target/**
             -D sonar.java.binaries=**/target/classes
+            -D sonar.coverage.jacoco.xmlReportPaths=target/jacoco_test_coverage_report/jacoco.xml
             -D sonar.scanner.truststorePath=${{ env.TRUSTSTORE_PATH }}
             -D sonar.scanner.truststorePassword=${{ secrets.IBM_SONARQUBE_CERT_PASSWORD }}
             ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.scan_type == 'pr'))
