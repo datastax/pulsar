@@ -58,6 +58,7 @@ public class GcpMetadataServerCredentialSupplierTest {
     private MutableClock clock;
     private final AtomicInteger tokenCalls = new AtomicInteger();
     private final AtomicInteger emailCalls = new AtomicInteger();
+    private final AtomicInteger emailFailuresLeft = new AtomicInteger();
     private final List<String> metadataFlavorHeaders = new CopyOnWriteArrayList<>();
     private final List<String> storageAuthHeaders = new CopyOnWriteArrayList<>();
     private volatile int tokenStatus;
@@ -68,6 +69,7 @@ public class GcpMetadataServerCredentialSupplierTest {
     public void setUp() throws IOException {
         tokenCalls.set(0);
         emailCalls.set(0);
+        emailFailuresLeft.set(0);
         metadataFlavorHeaders.clear();
         storageAuthHeaders.clear();
         tokenStatus = 200;
@@ -79,7 +81,11 @@ public class GcpMetadataServerCredentialSupplierTest {
         server.createContext(SA_PATH + "email", exchange -> {
             emailCalls.incrementAndGet();
             metadataFlavorHeaders.add(exchange.getRequestHeaders().getFirst("Metadata-Flavor"));
-            send(exchange, 200, email);
+            if (emailFailuresLeft.getAndDecrement() > 0) {
+                send(exchange, 503, "Metadata server is not ready");
+            } else {
+                send(exchange, 200, email);
+            }
         });
         server.createContext(SA_PATH + "token", exchange -> {
             int call = tokenCalls.incrementAndGet();
@@ -122,7 +128,46 @@ public class GcpMetadataServerCredentialSupplierTest {
     }
 
     private GcpMetadataServerCredentialSupplier newSupplier() {
-        return new GcpMetadataServerCredentialSupplier(metadataHost, HttpClient.newHttpClient(), clock);
+        return new GcpMetadataServerCredentialSupplier(metadataHost, HttpClient.newHttpClient(), clock,
+                GcpMetadataServerCredentialSupplier.EMAIL_ATTEMPTS, Duration.ofMillis(1));
+    }
+
+    @Test
+    public void readsEmailOnceWhenCreated() {
+        GcpMetadataServerCredentialSupplier supplier = newSupplier();
+        assertEquals(emailCalls.get(), 1);
+        assertEquals(tokenCalls.get(), 0);
+
+        supplier.get();
+        assertEquals(emailCalls.get(), 1);
+        assertEquals(tokenCalls.get(), 1);
+    }
+
+    @Test
+    public void retriesEmailWhileMetadataServerIsNotReady() {
+        emailFailuresLeft.set(GcpMetadataServerCredentialSupplier.EMAIL_ATTEMPTS - 1);
+
+        assertEquals(newSupplier().get().identity, EMAIL);
+        assertEquals(emailCalls.get(), GcpMetadataServerCredentialSupplier.EMAIL_ATTEMPTS);
+    }
+
+    @Test
+    public void failsWhenEmailCannotBeReadAfterRetries() {
+        emailFailuresLeft.set(Integer.MAX_VALUE);
+
+        IllegalStateException e = expectThrows(IllegalStateException.class, this::newSupplier);
+        assertTrue(e.getMessage().contains("after " + GcpMetadataServerCredentialSupplier.EMAIL_ATTEMPTS
+                + " attempts"), e.getMessage());
+        assertTrue(e.getCause().getMessage().contains("HTTP 503"), e.getCause().getMessage());
+        assertEquals(emailCalls.get(), GcpMetadataServerCredentialSupplier.EMAIL_ATTEMPTS);
+        assertEquals(tokenCalls.get(), 0);
+    }
+
+    @Test
+    public void failsOnEmptyEmail() {
+        email = "";
+        IllegalStateException e = expectThrows(IllegalStateException.class, this::newSupplier);
+        assertTrue(e.getCause().getMessage().contains("empty service account"), e.getCause().getMessage());
     }
 
     @Test
@@ -197,13 +242,21 @@ public class GcpMetadataServerCredentialSupplierTest {
 
     @Test
     public void metadataHostDefaultsAndCanBeOverridden() {
-        assertEquals(GcpMetadataServerCredentialSupplier.fromEnvironment(new HashMap<>()).getTokenUri().toString(),
+        assertEquals(GcpMetadataServerCredentialSupplier.serviceAccountUri(null, "token").toString(),
                 "http://metadata.google.internal" + SA_PATH + "token");
+        assertEquals(GcpMetadataServerCredentialSupplier.serviceAccountUri("169.254.169.254:8080/", "email")
+                        .toString(), "http://169.254.169.254:8080" + SA_PATH + "email");
 
+        GcpMetadataServerCredentialSupplier supplier =
+                GcpMetadataServerCredentialSupplier.fromEnvironment(metadataEnv());
+        assertEquals(supplier.getTokenUri().toString(), "http://" + metadataHost + SA_PATH + "token");
+        assertEquals(supplier.get().identity, EMAIL);
+    }
+
+    private Map<String, String> metadataEnv() {
         Map<String, String> env = new HashMap<>();
-        env.put("GCE_METADATA_HOST", "169.254.169.254:8080");
-        assertEquals(GcpMetadataServerCredentialSupplier.fromEnvironment(env).getTokenUri().toString(),
-                "http://169.254.169.254:8080" + SA_PATH + "token");
+        env.put(GcpMetadataServerCredentialSupplier.ENV_METADATA_HOST, metadataHost);
+        return env;
     }
 
     @Test
@@ -213,9 +266,10 @@ public class GcpMetadataServerCredentialSupplierTest {
             Files.writeString(keyFile, "{}");
             TieredStorageConfiguration config = gcsConfig(keyFile.toString());
 
-            JCloudBlobStoreProvider.GCS_CREDENTIAL_BUILDER.buildCredentials(config, new HashMap<>());
+            JCloudBlobStoreProvider.GCS_CREDENTIAL_BUILDER.buildCredentials(config, metadataEnv());
 
             assertFalse(config.getProviderCredentials() instanceof GcpMetadataServerCredentialSupplier);
+            assertEquals(emailCalls.get(), 0);
             assertEquals(tokenCalls.get(), 0);
         } finally {
             Files.deleteIfExists(keyFile);
@@ -226,9 +280,10 @@ public class GcpMetadataServerCredentialSupplierTest {
     public void gcsCredentialsUseMetadataServerWithoutKeyFile() {
         TieredStorageConfiguration config = gcsConfig(null);
 
-        JCloudBlobStoreProvider.GCS_CREDENTIAL_BUILDER.buildCredentials(config, new HashMap<>());
+        JCloudBlobStoreProvider.GCS_CREDENTIAL_BUILDER.buildCredentials(config, metadataEnv());
 
         assertTrue(config.getProviderCredentials() instanceof GcpMetadataServerCredentialSupplier);
+        assertEquals(emailCalls.get(), 1);
     }
 
     @Test

@@ -148,9 +148,9 @@ public class AzureWorkloadIdentityCredentialSupplier extends RefreshingTokenCred
         String source = "Azure AD token endpoint " + tokenEndpoint;
         if (response.statusCode() != 200) {
             // Only the error code and description of the error body are reported; error bodies carry no token.
-            JsonObject error = parseErrorResponse(response.body());
-            throw new IOException(source + " returned HTTP " + response.statusCode() + ": "
-                    + optionalString(error, "error") + " " + optionalString(error, "error_description"));
+            String error = describeErrorResponse(response.body());
+            throw new IOException(source + " returned HTTP " + response.statusCode()
+                    + (error.isEmpty() ? "" : ": " + error));
         }
         JsonObject json = parseTokenResponse(response.body(), source);
         return new Token(accountName, requiredString(json, "token_type", source),

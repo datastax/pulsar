@@ -129,14 +129,13 @@ abstract class RefreshingTokenCredentialSupplier implements Supplier<Credentials
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while getting " + describe(), e);
         } catch (Exception e) {
-            if (previous != null && clock.instant().isBefore(previous.expiresAt)) {
-                // The current token is inside the refresh margin but still valid: keep using it rather than
-                // failing offload on a transient identity provider error.
-                log.warn("Failed to refresh {}, the current token is valid until {}", describe(), previous.expiresAt,
-                        e);
-                return;
+            if (previous == null || !clock.instant().isBefore(previous.expiresAt)) {
+                // No token yet, or the current one has expired: fail, there is nothing usable to fall back to.
+                throw new IllegalStateException("Failed to get " + describe(), e);
             }
-            throw new IllegalStateException("Failed to get " + describe(), e);
+            // The current token is inside the refresh margin but still valid: keep using it rather than failing
+            // offload on a transient identity provider error. The refresh is retried after MIN_REFRESH_INTERVAL.
+            log.warn("Failed to refresh {}, the current token is valid until {}", describe(), previous.expiresAt, e);
         }
     }
 
@@ -211,20 +210,30 @@ abstract class RefreshingTokenCredentialSupplier implements Supplier<Credentials
     }
 
     /**
-     * Parses the body of a failed token request, only to put its error fields into an exception message. A proxy or
-     * gateway can answer with HTML or an empty body; that gives no fields, so the message still has the HTTP status.
+     * Describes the body of a failed token request for the caller's exception message: the error and
+     * error_description fields of an OAuth error response (RFC 6749 section 5.2), or "" if the body is not one.
+     * <p>
+     * It deliberately does not throw. The caller is already failing the request with an IOException that carries
+     * the HTTP status, and a proxy or gateway in front of the token endpoint can answer with HTML, plain text or an
+     * empty body. Throwing a parse error here would replace that status, the useful part, with "not JSON".
+     * </p>
      */
-    static JsonObject parseErrorResponse(String body) {
+    static String describeErrorResponse(String body) {
+        JsonElement element;
         try {
-            JsonElement element = JsonParser.parseString(body);
-            return element != null && element.isJsonObject() ? element.getAsJsonObject() : new JsonObject();
+            element = JsonParser.parseString(body);
         } catch (JsonParseException e) {
-            return new JsonObject();
+            return "";
         }
+        if (element == null || !element.isJsonObject()) {
+            return "";
+        }
+        JsonObject json = element.getAsJsonObject();
+        return (optionalString(json, "error") + " " + optionalString(json, "error_description")).trim();
     }
 
     /**
-     * Returns an optional string field, or "" if it is missing. Only for error fields of failed responses.
+     * Returns a string field, or "" if it is missing or not a primitive.
      */
     static String optionalString(JsonObject json, String name) {
         JsonElement value = json.get(name);

@@ -285,7 +285,15 @@ public class AzureWorkloadIdentityCredentialSupplierTest {
         tokenStatus = 502;
         tokenBodyOverride = "<html><body>Bad Gateway</body></html>";
         IllegalStateException e = expectThrows(IllegalStateException.class, newSupplier()::get);
-        assertTrue(e.getCause().getMessage().contains("HTTP 502"), e.getCause().getMessage());
+        assertTrue(e.getCause().getMessage().endsWith("returned HTTP 502"), e.getCause().getMessage());
+    }
+
+    @Test
+    public void reportsHttpStatusWhenErrorBodyIsJsonButNotAnObject() {
+        tokenStatus = 503;
+        tokenBodyOverride = "[\"Service Unavailable\"]";
+        IllegalStateException e = expectThrows(IllegalStateException.class, newSupplier()::get);
+        assertTrue(e.getCause().getMessage().endsWith("returned HTTP 503"), e.getCause().getMessage());
     }
 
     @Test

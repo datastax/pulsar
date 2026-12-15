@@ -136,11 +136,9 @@ public enum JCloudBlobStoreProvider implements Serializable, ConfigValidation, B
             Properties overrides = config.getOverrides();
 
             Supplier<Credentials> providerCredentials = config.getProviderCredentials();
-            if (providerCredentials instanceof AzureWorkloadIdentityCredentialSupplier) {
+            if (providerCredentials instanceof AzureWorkloadIdentityCredentialSupplier workloadIdentity) {
                 // Azure AD (workload identity): jclouds sends the credential as a bearer token and asks the
                 // supplier again for every request, so tokens refreshed by the supplier are picked up.
-                AzureWorkloadIdentityCredentialSupplier workloadIdentity =
-                        (AzureWorkloadIdentityCredentialSupplier) providerCredentials;
                 overrides.setProperty(AzureStorageProperties.AUTH_TYPE, AuthType.AZURE_AD.toString());
                 overrides.setProperty(AzureStorageProperties.ACCOUNT, workloadIdentity.getAccountName());
                 overrides.setProperty(AzureStorageProperties.TENANT_ID, workloadIdentity.getTenantId());

@@ -25,6 +25,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.Map;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -41,7 +42,8 @@ import org.apache.commons.lang3.StringUtils;
  * </p>
  * <p>
  * The metadata host can be overridden with GCE_METADATA_HOST, the variable Google's client libraries use.
- * Caching and refresh are handled by {@link RefreshingTokenCredentialSupplier}.
+ * The service account email is read once, when the supplier is created; the offloader creates it when it first
+ * builds a blob store. Caching and refresh of tokens are handled by {@link RefreshingTokenCredentialSupplier}.
  * </p>
  */
 @Slf4j
@@ -49,24 +51,41 @@ public class GcpMetadataServerCredentialSupplier extends RefreshingTokenCredenti
 
     static final String ENV_METADATA_HOST = "GCE_METADATA_HOST";
     static final String DEFAULT_METADATA_HOST = "metadata.google.internal";
-    static final String SERVICE_ACCOUNT_PATH = "/computeMetadata/v1/instance/service-accounts/default/";
+    // Fixed path of the GCE/GKE metadata server API; the host is configurable through GCE_METADATA_HOST.
+    static final String SERVICE_ACCOUNT_PATH = "/computeMetadata/v1/instance/service-accounts/default/"; // NOSONAR
+
+    // The GKE metadata server can briefly fail right after a pod starts, so reading the email is retried a few
+    // times (waiting 1s, then 2s) before giving up.
+    static final int EMAIL_ATTEMPTS = 3;
+    static final Duration EMAIL_RETRY_DELAY = Duration.ofSeconds(1);
 
     private final URI tokenUri;
-    private final URI emailUri;
     private final HttpClient httpClient;
-    // Fetched with the first token rather than in the constructor: the supplier is created when the offloader
-    // is configured, and a network call there would fail broker startup on a transient metadata server error
-    // instead of going through the token retry handling. Only read and written while the refresh lock is held
-    // (fetchToken, and describe from within refresh), so it needs no volatile.
-    private String email;
+    private final String email;
 
     GcpMetadataServerCredentialSupplier(String metadataHost, HttpClient httpClient, Clock clock) {
+        this(metadataHost, httpClient, clock, EMAIL_ATTEMPTS, EMAIL_RETRY_DELAY);
+    }
+
+    GcpMetadataServerCredentialSupplier(String metadataHost, HttpClient httpClient, Clock clock, int emailAttempts,
+                                        Duration emailRetryDelay) {
         super(clock);
+        this.tokenUri = serviceAccountUri(metadataHost, "token");
+        this.httpClient = httpClient;
+        URI emailUri = serviceAccountUri(metadataHost, "email");
+        try {
+            this.email = fetchEmail(emailUri, emailAttempts, emailRetryDelay);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while getting the service account from GCP metadata server "
+                    + emailUri, e);
+        }
+    }
+
+    static URI serviceAccountUri(String metadataHost, String name) {
         String host = StringUtils.isBlank(metadataHost) ? DEFAULT_METADATA_HOST : metadataHost.trim();
         String base = StringUtils.removeEnd(host.contains("://") ? host : "http://" + host, "/");
-        this.tokenUri = URI.create(base + SERVICE_ACCOUNT_PATH + "token");
-        this.emailUri = URI.create(base + SERVICE_ACCOUNT_PATH + "email");
-        this.httpClient = httpClient;
+        return URI.create(base + SERVICE_ACCOUNT_PATH + name);
     }
 
     static GcpMetadataServerCredentialSupplier fromEnvironment(Map<String, String> env) {
@@ -81,23 +100,45 @@ public class GcpMetadataServerCredentialSupplier extends RefreshingTokenCredenti
 
     @Override
     protected String describe() {
-        return "a GCP metadata server token for service account " + (email == null ? "default" : email);
+        return "a GCP metadata server token for service account " + email;
+    }
+
+    /**
+     * Reads the service account email, retrying transient failures, and fails with an IllegalStateException if it
+     * cannot be read, so that a missing or broken workload identity binding fails offload with a clear error.
+     */
+    private String fetchEmail(URI emailUri, int attempts, Duration retryDelay) throws InterruptedException {
+        Duration delay = retryDelay;
+        for (int attempt = 1; ; attempt++) {
+            try {
+                String serviceAccount = get(emailUri).trim();
+                if (serviceAccount.isEmpty()) {
+                    throw new IOException("GCP metadata server " + emailUri + " returned an empty service account");
+                }
+                if (!serviceAccount.endsWith(".gserviceaccount.com")) {
+                    // Workload Identity Federation without a Google service account returns
+                    // "<project>.svc.id.goog". Blob reads and writes still work, but jclouds needs a service account
+                    // email to derive the project, e.g. for creating a missing bucket.
+                    log.warn("The GCP metadata server returned '{}', which is not a Google service account email. "
+                            + "Bind the broker's Kubernetes service account to a Google service account "
+                            + "(iam.gke.io/gcp-service-account) for full GCS offload support.", serviceAccount);
+                }
+                return serviceAccount;
+            } catch (IOException e) {
+                if (attempt >= attempts) {
+                    throw new IllegalStateException("Failed to get the service account from GCP metadata server "
+                            + emailUri + " after " + attempts + " attempts", e);
+                }
+                log.warn("Failed to get the service account from GCP metadata server {} (attempt {} of {}), "
+                        + "retrying in {}: {}", emailUri, attempt, attempts, delay, e.getMessage());
+            }
+            Thread.sleep(delay.toMillis());
+            delay = delay.multipliedBy(2);
+        }
     }
 
     @Override
     protected Token fetchToken() throws IOException, InterruptedException {
-        if (email == null) {
-            String serviceAccount = get(emailUri).trim();
-            if (!serviceAccount.endsWith(".gserviceaccount.com")) {
-                // Workload Identity Federation without a Google service account returns "<project>.svc.id.goog".
-                // Blob reads and writes still work, but jclouds needs a service account email to derive the
-                // project, e.g. for creating a missing bucket.
-                log.warn("The GCP metadata server returned '{}', which is not a Google service account email. Bind "
-                        + "the broker's Kubernetes service account to a Google service account "
-                        + "(iam.gke.io/gcp-service-account) for full GCS offload support.", serviceAccount);
-            }
-            email = serviceAccount;
-        }
         String source = "GCP metadata server " + tokenUri;
         JsonObject json = parseTokenResponse(get(tokenUri), source);
         return new Token(email, requiredString(json, "token_type", source),
