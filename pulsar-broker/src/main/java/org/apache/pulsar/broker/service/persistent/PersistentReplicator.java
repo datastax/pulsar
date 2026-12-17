@@ -516,11 +516,15 @@ public abstract class PersistentReplicator extends AbstractReplicator
             terminate();
             return;
         } else if (!(exception instanceof TooManyRequestsException)) {
-            inFlightTask.setEntries(Collections.emptyList());
+            if (inFlightTask != null) {
+                inFlightTask.setEntries(Collections.emptyList());
+            }
             log.error("[{}] Error reading entries at {}. Retrying to read in {}s. ({})",
                     replicatorId, ctx, waitTimeMillis / 1000.0, exception.getMessage(), exception);
         } else {
-            inFlightTask.setEntries(Collections.emptyList());
+            if (inFlightTask != null) {
+                inFlightTask.setEntries(Collections.emptyList());
+            }
             if (log.isDebugEnabled()) {
                 log.debug("[{}] Throttled by bookies while reading at {}. Retrying to read in {}s. ({})",
                         replicatorId, ctx, waitTimeMillis / 1000.0, exception.getMessage(),
