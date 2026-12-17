@@ -76,6 +76,13 @@ public class OneWayReplicatorUsingGlobalPartitionedTest extends OneWayReplicator
         super.testReplicatorProducerStatInTopic();
     }
 
+
+    @Override
+    @Test(enabled = false)
+    public void testProbBKErrorWhenReplicating() throws Exception {
+        super.testProbBKErrorWhenReplicating();
+    }
+
     @Override
     @Test(enabled = false)
     public void testCreateRemoteConsumerFirst() throws Exception {
